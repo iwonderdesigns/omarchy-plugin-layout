@@ -1,0 +1,445 @@
+import QtQuick
+import QtQuick.Controls as Controls
+import Quickshell
+import Quickshell.Hyprland
+import Quickshell.Io
+import qs.Commons
+import qs.Commons as Commons
+import qs.Ui
+
+// The saved layouts, in a card under a bar icon. scripts/layouts.py reads and
+// moves the windows; this shows what it reports and passes on what was asked.
+BarWidget {
+  id: root
+  moduleName: "iwonderdesigns.layout"
+
+  readonly property string helper: decodeURIComponent(String(Qt.resolvedUrl("scripts/layouts.py")).replace(/^file:\/\//, ""))
+  property var layouts: []
+  property string error: ""
+
+  // "" shows the list, "new" the form for a new layout, an id that layout's.
+  property string editing: ""
+  property string confirming: ""
+  property string updated: ""
+  property int cursor: -1
+
+  property bool popupOpen: false
+  // open, close and opened let a key binding toggle the card:
+  // omarchy-shell shell toggle iwonderdesigns.layout
+  readonly property bool opened: popupOpen
+  function open() { popupOpen = true }
+  function close() { popupOpen = false }
+  onPopupOpenChanged: {
+    if (!popupOpen) return
+    editing = ""
+    confirming = ""
+    updated = ""
+    error = ""
+    cursor = -1
+    refresh()
+  }
+
+  implicitWidth: button.implicitWidth
+  implicitHeight: button.implicitHeight
+
+  function refresh() {
+    if (status.running) status.again = true
+    else status.running = true
+  }
+
+  function receive(text) {
+    var reply
+    try { reply = JSON.parse(text) } catch (e) { return false }
+    error = reply.ok ? "" : String(reply.error)
+    if (reply.ok) layouts = reply.layouts
+    return reply.ok === true
+  }
+
+  function change(args, done) {
+    if (changer.running) return
+    changer.done = done
+    changer.command = [helper].concat(args)
+    changer.running = true
+  }
+
+  // On its own, so that a reloading shell can't stop it with windows half moved.
+  function load(id) {
+    close()
+    Quickshell.execDetached([helper, "load", id, strings.t("missingTitle"), strings.t("failed")])
+  }
+
+  function update(id) {
+    change(["update", id], function() {
+      updated = id
+      updatedTimer.restart()
+    })
+  }
+
+  function remove(id) {
+    change(["delete", id], function() {
+      confirming = ""
+      cursor = -1
+    })
+  }
+
+  function edit(id) {
+    var layout = layouts.find(function(l) { return l.id === id })
+    confirming = ""
+    error = ""
+    nameField.text = layout ? layout.name : ""
+    descriptionField.text = layout ? layout.description : ""
+    descriptionField.cursorPosition = 0
+    editing = id
+    nameField.forceActiveFocus()
+    nameField.selectAll()
+  }
+
+  function submit() {
+    var name = nameField.text.trim()
+    if (name === "") return
+    change((editing === "new" ? ["save"] : ["edit", editing]).concat([name, descriptionField.text.trim()]), showList)
+  }
+
+  function showList() {
+    editing = ""
+    confirming = ""
+    keys.forceActiveFocus()
+  }
+
+  Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
+
+  Process {
+    id: status
+    property bool again: false
+    command: [root.helper, "status"]
+    stdout: StdioCollector { onStreamFinished: if (!changer.running) root.receive(text) }
+    onExited: if (again) {
+      again = false
+      running = true
+    }
+  }
+
+  Process {
+    id: changer
+    property var done: null
+    stdout: StdioCollector { onStreamFinished: if (root.receive(text) && changer.done) changer.done() }
+  }
+
+  Timer { id: updatedTimer; interval: 1500; onTriggered: root.updated = "" }
+
+  // Windows moving while the card is open can change which layout is active.
+  Timer { id: settle; interval: 200; onTriggered: root.refresh() }
+  Connections {
+    target: Hyprland
+    enabled: root.popupOpen
+    function onRawEvent(event) {
+      if (/^(openwindow|closewindow|movewindow|changefloatingmode|fullscreen|moveworkspace|monitor)/.test(event.name)) settle.restart()
+    }
+  }
+
+  WidgetButton {
+    id: button
+    anchors.fill: parent
+    bar: root.bar
+    text: "󰕴"
+    tooltipText: strings.t("title")
+    onPressed: root.popupOpen = !root.popupOpen
+  }
+
+  component PlainText: Text {
+    textFormat: Text.PlainText
+    color: Commons.Color.popups.text
+    font.family: Style.font.family
+    font.pixelSize: Style.font.body
+    elide: Text.ElideRight
+  }
+
+  KeyboardPanel {
+    id: popup
+    anchorItem: root
+    bar: root.bar
+    owner: root
+    open: root.popupOpen
+    focusTarget: keys
+    contentWidth: popup.fittedContentWidth(Style.space(400))
+    contentHeight: popup.fittedContentHeight(header.height + Style.space(10) + body.implicitHeight, Style.space(560))
+
+    PanelKeyCatcher {
+      id: keys
+      anchors.fill: parent
+      blocked: root.editing !== ""
+      onMoveRequested: function(dx, dy) {
+        if (dy === 0 || root.layouts.length === 0) return
+        root.confirming = ""
+        root.cursor = root.cursor < 0 ? (dy > 0 ? 0 : root.layouts.length - 1)
+          : Math.max(0, Math.min(root.layouts.length - 1, root.cursor + dy))
+      }
+      onActivateRequested: {
+        var layout = root.layouts[root.cursor]
+        if (!layout) return
+        if (root.confirming === layout.id) root.remove(layout.id)
+        else root.load(layout.id)
+      }
+      onDeleteRequested: if (root.layouts[root.cursor]) root.confirming = root.layouts[root.cursor].id
+      onCloseRequested: {
+        if (root.confirming !== "") root.confirming = ""
+        else root.close()
+      }
+
+      Item {
+        id: header
+        width: parent.width
+        height: Math.max(title.implicitHeight, add.height)
+
+        PlainText {
+          id: title
+          anchors.left: parent.left
+          anchors.right: add.left
+          anchors.verticalCenter: parent.verticalCenter
+          text: root.editing === "" ? strings.t("title") : root.editing === "new" ? strings.t("newTitle") : strings.t("editTitle")
+          font.pixelSize: Style.font.subtitle
+          font.bold: true
+        }
+        PanelActionButton {
+          id: add
+          visible: root.editing === ""
+          anchors.right: parent.right
+          anchors.verticalCenter: parent.verticalCenter
+          iconText: "󰐕"
+          tooltipText: strings.t("new")
+          foreground: Commons.Color.popups.text
+          onClicked: root.edit("new")
+        }
+      }
+
+      Flickable {
+        id: list
+        anchors.top: header.bottom
+        anchors.topMargin: Style.space(10)
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        contentWidth: width
+        contentHeight: body.implicitHeight
+        clip: true
+        boundsBehavior: Flickable.StopAtBounds
+        // A pixel of slack, as the card's height is rounded.
+        interactive: contentHeight > height + 1
+        Controls.ScrollBar.vertical: Controls.ScrollBar {
+          id: scrollBar
+          policy: list.interactive ? Controls.ScrollBar.AlwaysOn : Controls.ScrollBar.AlwaysOff
+          contentItem: Rectangle {
+            implicitWidth: Style.space(4)
+            radius: width / 2
+            color: Commons.Color.popups.text
+            opacity: scrollBar.pressed ? 0.8 : scrollBar.hovered ? 0.6 : 0.4
+          }
+        }
+
+        WheelScroll { flickable: list }
+
+        Column {
+          id: body
+          width: list.width - (list.interactive ? scrollBar.width + Style.space(4) : 0)
+          spacing: Style.space(6)
+
+          PlainText {
+            visible: root.error !== ""
+            width: parent.width
+            text: root.error
+            color: Commons.Color.urgent
+            wrapMode: Text.Wrap
+            maximumLineCount: 4
+          }
+
+          Column {
+            visible: root.editing !== ""
+            width: parent.width
+            spacing: Style.space(8)
+
+            TextField {
+              id: nameField
+              width: parent.width
+              placeholderText: strings.t("name")
+              maximumLength: 60
+              foreground: Commons.Color.popups.text
+              onAccepted: root.submit()
+              Keys.onEscapePressed: root.showList()
+              KeyNavigation.tab: descriptionField
+            }
+            TextField {
+              id: descriptionField
+              width: parent.width
+              placeholderText: strings.t("description")
+              maximumLength: 200
+              foreground: Commons.Color.popups.text
+              onAccepted: root.submit()
+              Keys.onEscapePressed: root.showList()
+              KeyNavigation.tab: cancelButton
+              KeyNavigation.backtab: nameField
+            }
+            Row {
+              anchors.right: parent.right
+              spacing: Style.space(8)
+              Button {
+                id: cancelButton
+                text: strings.t("cancel")
+                foreground: Commons.Color.popups.text
+                focusable: true
+                bordered: true
+                onClicked: root.showList()
+                Keys.onEscapePressed: root.showList()
+                KeyNavigation.tab: saveButton
+              }
+              Button {
+                id: saveButton
+                text: strings.t("save")
+                foreground: Commons.Color.popups.text
+                enabled: nameField.text.trim() !== "" && !changer.running
+                opacity: enabled ? 1 : 0.5
+                focusable: true
+                bordered: true
+                onClicked: root.submit()
+                Keys.onEscapePressed: root.showList()
+                KeyNavigation.tab: nameField
+              }
+            }
+          }
+
+          PlainText {
+            visible: root.editing === "" && root.layouts.length === 0 && root.error === ""
+            width: parent.width
+            text: strings.t("empty")
+            wrapMode: Text.Wrap
+            opacity: 0.7
+          }
+
+          Repeater {
+            model: root.editing === "" ? root.layouts : []
+
+            Rectangle {
+              id: row
+              required property var modelData
+              required property int index
+              readonly property bool active: modelData.active === true
+              readonly property bool confirm: root.confirming === modelData.id
+
+              width: body.width
+              height: Math.max(words.implicitHeight, actions.height) + Style.space(16)
+              radius: Style.cornerRadius
+              color: rowMouse.containsMouse || root.cursor === index ? Style.hoverFill
+                : active ? Style.selectedFillFor(Commons.Color.popups.text, Commons.Color.accent) : "transparent"
+
+              MouseArea {
+                id: rowMouse
+                anchors.fill: parent
+                enabled: !row.confirm
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: root.load(row.modelData.id)
+              }
+
+              // The mark of the layout that is on screen.
+              Rectangle {
+                visible: row.active
+                anchors.left: parent.left
+                anchors.top: parent.top
+                anchors.bottom: parent.bottom
+                width: Style.space(3)
+                radius: Math.min(Style.cornerRadius, width / 2)
+                color: Commons.Color.accent
+              }
+
+              Column {
+                id: words
+                anchors.left: parent.left
+                anchors.leftMargin: Style.space(12)
+                anchors.right: row.confirm ? confirmActions.left : actions.left
+                anchors.rightMargin: Style.space(8)
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: Style.space(2)
+
+                PlainText {
+                  width: parent.width
+                  text: row.confirm ? strings.t("confirmDelete").arg(row.modelData.name) : row.modelData.name
+                  color: row.active && !row.confirm ? Commons.Color.accent : Commons.Color.popups.text
+                  font.bold: !row.confirm
+                  wrapMode: row.confirm ? Text.Wrap : Text.NoWrap
+                  maximumLineCount: row.confirm ? 3 : 1
+                }
+                PlainText {
+                  visible: text !== "" && !row.confirm
+                  width: parent.width
+                  text: row.modelData.description
+                  font.pixelSize: Style.font.bodySmall
+                  opacity: 0.75
+                  wrapMode: Text.Wrap
+                  maximumLineCount: 2
+                }
+                PlainText {
+                  visible: !row.confirm
+                  width: parent.width
+                  text: (row.active ? strings.t("active") + "  ·  " : "")
+                    + strings.tn("windows", row.modelData.windows).arg(Commons.I18n.formatNumber(row.modelData.windows))
+                  font.pixelSize: Style.font.caption
+                  opacity: 0.55
+                }
+              }
+
+              Row {
+                id: actions
+                visible: !row.confirm
+                anchors.right: parent.right
+                anchors.rightMargin: Style.space(8)
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: Style.space(2)
+
+                PanelActionButton {
+                  iconText: root.updated === row.modelData.id ? "󰄬" : "󰑐"
+                  tooltipText: root.updated === row.modelData.id ? strings.t("updated") : strings.t("update")
+                  foreground: Commons.Color.popups.text
+                  onClicked: root.update(row.modelData.id)
+                }
+                PanelActionButton {
+                  iconText: "󰩺"
+                  tooltipText: strings.t("delete")
+                  foreground: Commons.Color.popups.text
+                  hoverColor: Commons.Color.urgent
+                  onClicked: root.confirming = row.modelData.id
+                }
+                PanelActionButton {
+                  iconText: "󰲶"
+                  tooltipText: strings.t("edit")
+                  foreground: Commons.Color.popups.text
+                  onClicked: root.edit(row.modelData.id)
+                }
+              }
+
+              Row {
+                id: confirmActions
+                visible: row.confirm
+                anchors.right: parent.right
+                anchors.rightMargin: Style.space(8)
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: Style.space(6)
+
+                Button {
+                  text: strings.t("cancel")
+                  foreground: Commons.Color.popups.text
+                  bordered: true
+                  onClicked: root.confirming = ""
+                }
+                Button {
+                  text: strings.t("delete")
+                  foreground: Commons.Color.urgent
+                  bordered: true
+                  onClicked: root.remove(row.modelData.id)
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

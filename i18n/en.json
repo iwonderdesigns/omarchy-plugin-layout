@@ -1,0 +1,23 @@
+{
+  "title": "Layouts",
+  "new": "Save the current windows as a new layout",
+  "newTitle": "New layout",
+  "editTitle": "Edit layout",
+  "empty": "No saved layouts yet. Arrange your windows, then press + to save them.",
+  "name": "Name",
+  "description": "Description (optional)",
+  "save": "Save",
+  "cancel": "Cancel",
+  "update": "Update to the current windows",
+  "updated": "Updated",
+  "delete": "Delete",
+  "edit": "Edit name and description",
+  "confirmDelete": "Delete “%1”? Your windows stay open.",
+  "windows": {
+    "one": "%1 window",
+    "other": "%1 windows"
+  },
+  "active": "Active",
+  "missingTitle": "Some apps didn't open",
+  "failed": "Couldn't switch layouts"
+}

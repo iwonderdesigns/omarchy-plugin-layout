@@ -1,0 +1,684 @@
+#!/usr/bin/env python3
+"""Save and restore window arrangements on Hyprland.
+
+  layouts.py status                       the saved layouts, and which is on screen
+  layouts.py save NAME [DESCRIPTION]      save the windows as a new layout
+  layouts.py update ID                    save the windows over a layout
+  layouts.py edit ID NAME [DESCRIPTION]   rename a layout
+  layouts.py delete ID
+  layouts.py load ID [MISSING FAILED]     put the windows back, opening missing apps;
+                                          with those two headlines, it notifies of trouble
+
+Every command prints one JSON object. No window is ever closed.
+"""
+import fcntl
+import json
+import os
+import re
+import shlex
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+
+HOME = Path.home()
+CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config")
+STORE = Path(os.environ.get("OMARCHY_LAYOUTS_FILE") or CONFIG / "omarchy/layouts.json")
+# Apps start in units of their own, so restarting the shell doesn't close them.
+LAUNCHER = shlex.split(os.environ.get("OMARCHY_LAYOUTS_LAUNCHER", "uwsm-app --"))
+LAUNCH_TIMEOUT = float(os.environ.get("OMARCHY_LAYOUTS_TIMEOUT", "20"))
+
+PARKING = "special:layout-parking"
+FLOATING_MODE_TAG = "omarchy-floating-workspace"
+TOLERANCE = 0.02  # of the monitor's size
+NAME_MAX, DESCRIPTION_MAX = 60, 200
+SHELLS = {"bash", "zsh", "fish", "sh", "nu", "dash"}
+# Their flags for the directory to start in and for the window class.
+TERMINALS = {"foot": ("--working-directory", "--app-id"), "footclient": ("--working-directory", "--app-id"),
+             "ghostty": ("--working-directory", "--class"), "alacritty": ("--working-directory", "--class"),
+             "kitty": ("--directory", "--class")}
+
+
+class LayoutError(Exception):
+    pass
+
+
+# --- Hyprland ---------------------------------------------------------------
+
+def request(message):
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    path = f"{runtime}/hypr/{os.environ.get('HYPRLAND_INSTANCE_SIGNATURE', '')}/.socket.sock"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(5)
+        sock.connect(path)
+        sock.sendall(message.encode())
+        reply = b""
+        while chunk := sock.recv(65536):
+            reply += chunk
+    return reply.decode(errors="replace")
+
+
+def query(what):
+    return json.loads(request("j/" + what))
+
+
+def lua(value):
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return repr(value)
+    return '"' + re.sub(r'[\\"]', r"\\\g<0>", str(value)).replace("\n", " ") + '"'
+
+
+def dispatch(name, **args):
+    body = ", ".join(f"{key} = {lua(value)}" for key, value in args.items())
+    return call(f"hl.dsp.{name}({{ {body} }})")
+
+
+def call(expression):
+    reply = request("/dispatch " + expression).strip()
+    if reply != "ok":
+        print(f"{expression}: {reply}", file=sys.stderr)
+    return reply == "ok"
+
+
+def window_ref(client):
+    return "address:" + client["address"]
+
+
+def workspace_ref(name):
+    return name if re.fullmatch(r"\d+|special:.*", name) else "name:" + name
+
+
+def logical_size(monitor):
+    width, height = monitor["width"] / monitor["scale"], monitor["height"] / monitor["scale"]
+    return [round(height), round(width)] if monitor.get("transform", 0) % 2 else [round(width), round(height)]
+
+
+# --- The windows on screen ---------------------------------------------------
+
+def snapshot():
+    """Every window and workspace as they are, positions relative to the monitor."""
+    monitors = {m["id"]: m for m in query("monitors")}
+    modes = {w["name"]: w.get("tiledLayout") or "dwindle" for w in query("workspaces")}
+    visible = {m["activeWorkspace"]["name"] for m in monitors.values()}
+    windows, workspaces = [], {}
+    for client in query("clients"):
+        monitor = monitors.get(client["monitor"])
+        name = client["workspace"]["name"]
+        if not client["mapped"] or not client["class"] or not monitor or name == PARKING:
+            continue
+        if FLOATING_MODE_TAG in [tag.rstrip("*") for tag in client.get("tags") or []]:
+            modes[name] = "floating"
+        windows.append({
+            "address": client["address"], "pid": client["pid"],
+            "class": client["class"], "title": client["title"],
+            "workspace": name,
+            "floating": client["floating"], "pinned": client["pinned"],
+            "fullscreen": client["fullscreen"],
+            "rect": [client["at"][0] - monitor["x"], client["at"][1] - monitor["y"], *client["size"]],
+            "screen": logical_size(monitor),
+        })
+        workspaces[name] = {"name": name, "monitor": monitor["name"],
+                            "description": monitor.get("description", ""),
+                            "visible": name in visible}
+    for name, workspace in workspaces.items():
+        workspace["mode"] = modes.get(name, "dwindle")
+    return {"windows": windows, "workspaces": list(workspaces.values())}
+
+
+# --- Comparing ----------------------------------------------------------------
+
+def fractions(window):
+    width, height = window["screen"]
+    x, y, w, h = window["rect"]
+    return [x / width, y / height, w / width, h / height]
+
+
+def same_place(saved, current, mode="dwindle"):
+    if saved["workspace"] != current["workspace"] or saved["fullscreen"] != current["fullscreen"]:
+        return False
+    if saved["workspace"].startswith("special:") or saved["fullscreen"]:
+        return True
+    if saved["floating"] != current["floating"]:
+        return False
+    a, b = fractions(saved), fractions(current)
+    if mode == "scrolling" and not saved["floating"]:
+        a, b = a[2:], b[2:]  # the strip scrolls, so only sizes hold still
+    return all(abs(p - q) <= TOLERANCE for p, q in zip(a, b))
+
+
+def match(saved, current, modes, prefer_title):
+    """Pair saved windows with open ones of the same class: {saved index: open index}."""
+    pairs = []
+    for i, want in enumerate(saved):
+        for j, have in enumerate(current):
+            if want["class"] != have["class"]:
+                continue
+            in_place = same_place(want, have, modes.get(want["workspace"], "dwindle"))
+            title = bool(want["title"]) and want["title"] == have["title"]
+            on_workspace = want["workspace"] == have["workspace"]
+            score = (title, in_place, on_workspace) if prefer_title else (in_place, on_workspace, title)
+            pairs.append((score, -i, -j))
+    taken_saved, taken_open, result = set(), set(), {}
+    for _, i, j in sorted(pairs, reverse=True):
+        if -i not in taken_saved and -j not in taken_open:
+            taken_saved.add(-i)
+            taken_open.add(-j)
+            result[-i] = -j
+    return result
+
+
+def is_active(layout, now):
+    saved, current = layout["windows"], now["windows"]
+    modes = {w["name"]: w["mode"] for w in layout["workspaces"]}
+    now_modes = {w["name"]: w["mode"] for w in now["workspaces"]}
+    if not saved or any(now_modes.get(name) != mode for name, mode in modes.items() if not name.startswith("special:")):
+        return False
+    pairs = match(saved, current, modes, prefer_title=False)
+    return len(pairs) == len(saved) and all(
+        same_place(saved[i], current[j], modes.get(saved[i]["workspace"], "dwindle")) for i, j in pairs.items())
+
+
+def active_ids(layouts, now):
+    """The layouts on screen. One that is part of another gives way to the fuller one."""
+    active = [layout for layout in layouts if is_active(layout, now)]
+    most = max((len(layout["windows"]) for layout in active), default=0)
+    return {layout["id"] for layout in active if len(layout["windows"]) == most}
+
+
+# --- Tiling -------------------------------------------------------------------
+
+def bounds(windows):
+    rects = [w["rect"] for w in windows]
+    return [min(r[0] for r in rects), min(r[1] for r in rects),
+            max(r[0] + r[2] for r in rects), max(r[1] + r[3] for r in rects)]
+
+
+def split_tree(windows, border=0):
+    """The dwindle tree behind a set of tiles.
+
+    A leaf is a window. A split is {axis, ratio, first, second}, with the ratio
+    as Hyprland counts it: 1 is half each.
+    """
+    outer = bounds(windows)
+
+    def edge(value, side, gap):
+        # A tile on the rim of the workspace has no inner gap on that side.
+        rim = abs(value - outer[side]) <= 2
+        reach = border if rim else gap / 2
+        return value - reach if side < 2 else value + reach
+
+    def build(group):
+        if len(group) == 1:
+            return group[0]
+        best = None
+        for axis in (0, 1):
+            ordered = sorted(group, key=lambda w: w["rect"][axis])
+            for cut in range(1, len(ordered)):
+                end = max(w["rect"][axis] + w["rect"][axis + 2] for w in ordered[:cut])
+                gap = min(w["rect"][axis] for w in ordered[cut:]) - end
+                if best is None or gap > best[0]:
+                    best = (gap, axis, ordered[:cut], ordered[cut:], end)
+        gap, axis, first, second, end = best
+        if gap < -2:  # overlapping, as grouped windows are: no tree fits exactly
+            return {"axis": axis, "ratio": 1.0, "first": build(first), "second": build(second)}
+        box = bounds(group)
+        start, stop = edge(box[axis], axis, gap), edge(box[axis + 2], axis + 2, gap)
+        ratio = 2 * (end + gap / 2 - start) / max(1, stop - start)
+        return {"axis": axis, "ratio": min(1.9, max(0.1, ratio)), "first": build(first), "second": build(second)}
+
+    return build(windows)
+
+
+def first_leaf(node):
+    while "axis" in node:
+        node = node["first"]
+    return node
+
+
+def tile_steps(node):
+    """The moves that grow the tree from its first leaf, as (beside, axis, ratio, window)."""
+    if "axis" not in node:
+        return []
+    beside, window = first_leaf(node["first"]), first_leaf(node["second"])
+    return [(beside, node["axis"], node["ratio"], window), *tile_steps(node["first"]), *tile_steps(node["second"])]
+
+
+# --- Opening apps ---------------------------------------------------------------
+
+def desktop_dirs():
+    data_home = os.environ.get("XDG_DATA_HOME") or str(HOME / ".local/share")
+    data_dirs = os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share"
+    return [Path(d) / "applications" for d in [data_home, *data_dirs.split(":")] if d]
+
+
+def read_entry(path):
+    """A desktop file as {section: {key: value}}."""
+    sections, section = {}, None
+    try:
+        text = path.read_text(errors="replace")
+    except OSError:
+        return {}
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("[") and line.endswith("]"):
+            section = sections.setdefault(line[1:-1], {})
+        elif section is not None and "=" in line and not line.startswith("#"):
+            key, value = line.split("=", 1)
+            section.setdefault(key.strip(), value.strip())
+    return sections
+
+
+def find_entry(window_class, dirs=None):
+    """The file name of the desktop entry whose windows have this class."""
+    best = None
+    for rank, directory in enumerate(dirs or desktop_dirs()):
+        for path in sorted(directory.glob("*.desktop")):
+            entry = read_entry(path).get("Desktop Entry", {})
+            if not entry.get("Exec") or entry.get("Hidden") == "true":
+                continue
+            wm_class = entry.get("StartupWMClass", "")
+            scores = [wm_class == window_class, path.stem == window_class,
+                      wm_class.lower() == window_class.lower(), path.stem.lower() == window_class.lower()]
+            if not any(scores):
+                continue
+            key = (scores.index(True), entry.get("NoDisplay") == "true", rank, path.name)
+            if best is None or key < best:
+                best = key
+    return best[3] if best else None
+
+
+def entry_command(name, another, dirs=None):
+    """A desktop entry's command, or the one for another window of a running app."""
+    for directory in dirs or desktop_dirs():
+        sections = read_entry(directory / name)
+        if not sections.get("Desktop Entry", {}).get("Exec"):
+            continue
+        command = sections["Desktop Entry"]["Exec"]
+        if another:
+            for action in ("new-window", "new-empty-window", "NewWindow"):
+                command = sections.get(f"Desktop Action {action}", {}).get("Exec") or command
+        return [re.sub("%%", "%", part) for part in shlex.split(command) if not re.fullmatch(r"%[a-zA-Z]", part)]
+    return None
+
+
+def process(pid, what):
+    try:
+        if what == "cwd":
+            return os.readlink(f"/proc/{pid}/cwd")
+        return Path(f"/proc/{pid}/{what}").read_bytes().decode(errors="replace")
+    except OSError:
+        return ""
+
+
+def shell_directory(pid):
+    """Where the shell in a terminal window is."""
+    queue = [pid]
+    while queue:
+        current = queue.pop(0)
+        if current != pid and process(current, "comm").strip() in SHELLS:
+            return process(current, "cwd")
+        queue += [int(child) for child in process(current, f"task/{current}/children").split()]
+    return ""
+
+
+def launch_info(window, shared):
+    """How to open this window's app again."""
+    argv = [part for part in process(window["pid"], "cmdline").split("\0") if part]
+    program = os.path.basename(argv[0]) if argv else ""
+    info = {}
+    entry = find_entry(window["class"])
+    if entry:
+        info["desktop"] = entry
+    elif program in TERMINALS:
+        # Only the terminal: what it was running isn't run again unasked.
+        info["command"] = [argv[0], f"{TERMINALS[program][1]}={window['class']}"]
+    elif argv:
+        info["command"] = argv
+    if program in TERMINALS and not shared:
+        directory = shell_directory(window["pid"])
+        if directory and not directory.endswith(" (deleted)"):
+            info["directory"] = directory
+    return info
+
+
+def launch(window, another):
+    info = window.get("launch") or {}
+    command = entry_command(info["desktop"], another) if info.get("desktop") else info.get("command")
+    if not command:
+        return False
+    command = list(command)
+    directory = info.get("directory")
+    if directory and os.path.isdir(directory):
+        flags = TERMINALS.get(os.path.basename(command[0]))
+        if flags:
+            command.insert(1, f"{flags[0]}={directory}")
+        command = ["env", f"--chdir={directory}", *command]
+    try:
+        subprocess.Popen([*LAUNCHER, *command], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError as error:
+        print(f"{command}: {error}", file=sys.stderr)
+        return False
+    return True
+
+
+# --- Loading --------------------------------------------------------------------
+
+def spare_workspace(near, used):
+    """An empty workspace in the same block of ten, which Omarchy keeps per monitor."""
+    if not near.isdigit():
+        return None
+    start = (int(near) - 1) // 10 * 10 + 1
+    return next((str(n) for n in range(start, start + 10) if str(n) not in used), None)
+
+
+def open_missing(saved, modes):
+    """Open the apps that have no window, and wait for them. Returns the pairs and the windows."""
+    now = snapshot()["windows"]
+    pairs = match(saved, now, modes, prefer_title=True)
+    missing = [i for i in range(len(saved)) if i not in pairs]
+    if not missing:
+        return pairs, now
+    running = {w["class"] for w in now}
+    waiting = False
+    for i in missing:
+        waiting = launch(saved[i], saved[i]["class"] in running) or waiting
+        running.add(saved[i]["class"])
+    deadline = time.monotonic() + LAUNCH_TIMEOUT
+    while waiting and len(pairs) < len(saved) and time.monotonic() < deadline:
+        time.sleep(0.2)
+        now = snapshot()["windows"]
+        pairs = match(saved, now, modes, prefer_title=True)
+    return pairs, now
+
+
+def arrange(layout, pairs, now):
+    saved = layout["windows"]
+    modes = {w["name"]: w["mode"] for w in layout["workspaces"]}
+    state = snapshot()
+    now_modes = {w["name"]: w["mode"] for w in state["workspaces"]}
+    monitors = {m["name"]: m for m in query("monitors")}
+    by_description = {m.get("description"): m["name"] for m in monitors.values() if m.get("description")}
+    focused = next((name for name, m in monitors.items() if m["focused"]), None)
+    border = (query("getoption general:border_size") or {}).get("int", 0)
+
+    def monitor_for(workspace):
+        # A dock renames its connectors, so the monitor itself comes first.
+        return by_description.get(workspace["description"]) or (
+            workspace["monitor"] if workspace["monitor"] in monitors else None)
+
+    placed = [(saved[i], now[j]) for i, j in pairs.items()]
+    ours = {have["address"] for _, have in placed}
+    used = {w["workspace"] for w in now} | set(modes)
+
+    for want, have in placed:
+        if have["fullscreen"] and not same_place(want, have):
+            dispatch("window.fullscreen", mode="fullscreen" if have["fullscreen"] >= 2 else "maximized",
+                     action="unset", window=window_ref(have))
+        if have["pinned"] and not want["pinned"]:
+            dispatch("window.pin", window=window_ref(have))
+
+    for workspace in layout["workspaces"]:
+        name = workspace["name"]
+        special = name.startswith("special:")
+        target = None if special else monitor_for(workspace)
+        here = [(want, have) for want, have in placed if want["workspace"] == name]
+        if not here:
+            continue
+
+        changing_mode = not special and now_modes.get(name, "dwindle") != workspace["mode"]
+        settled = not changing_mode and all(same_place(want, have, workspace["mode"]) for want, have in here)
+        strangers = [w for w in now if w["workspace"] == name and w["address"] not in ours and not w["floating"]]
+        if settled and not strangers:
+            if target:
+                dispatch("workspace.move", workspace=workspace_ref(name), monitor=target)
+            continue
+
+        if special:
+            for _, have in here:
+                dispatch("window.move", workspace=name, follow=False, window=window_ref(have))
+            continue
+
+        # Tiles that aren't in the layout would take part of its splits.
+        if strangers and (spare := spare_workspace(name, used)):
+            used.add(spare)
+            for window in strangers:
+                dispatch("window.move", workspace=spare, follow=False, window=window_ref(window))
+
+        for _, have in here:
+            dispatch("window.move", workspace=PARKING, follow=False, window=window_ref(have))
+        if target:
+            dispatch("focus", monitor=target)
+        dispatch("focus", workspace=workspace_ref(name))
+        if target:
+            dispatch("workspace.move", workspace=workspace_ref(name), monitor=target)
+        if changing_mode or workspace["mode"] != "dwindle":
+            subprocess.run(["omarchy-hyprland-workspace-layout-toggle", workspace["mode"]],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False)
+
+        def put(have):
+            dispatch("window.move", workspace=workspace_ref(name), follow=False, window=window_ref(have))
+
+        tiles = [{**want, "have": have} for want, have in here if not want["floating"]]
+        for tile in tiles:
+            dispatch("window.float", action="off", window=window_ref(tile["have"]))
+        if tiles and workspace["mode"] == "scrolling":
+            columns = sorted(tiles, key=lambda t: (t["rect"][0], t["rect"][1]))
+            for tile in columns:
+                put(tile["have"])
+                dispatch("focus", window=window_ref(tile["have"]))
+            # A column alone fills the screen whatever its share, so sizes come after.
+            for tile in columns if len(columns) > 1 else []:
+                dispatch("focus", window=window_ref(tile["have"]))
+                share = fractions(tile)[2]
+                call(f'hl.dsp.layout("colresize {share:.4f}")')
+                # A share counts the column's gaps, so the first try falls short by them.
+                got = next((w for w in snapshot()["windows"] if w["address"] == tile["have"]["address"]), None)
+                if got:
+                    share += share - fractions(got)[2]
+                    call(f'hl.dsp.layout("colresize {min(1.0, max(0.1, share)):.4f}")')
+        elif tiles:
+            tree = split_tree(tiles, border)
+            put(first_leaf(tree)["have"])
+            for beside, axis, ratio, tile in tile_steps(tree):
+                dispatch("focus", window=window_ref(beside["have"]))
+                call(f'hl.dsp.layout("preselect {"rd"[axis]}")')
+                put(tile["have"])
+                dispatch("focus", window=window_ref(beside["have"]))
+                call(f'hl.dsp.layout("splitratio {ratio:.4f} exact")')
+
+        place = next((m for m in query("monitors") if m["activeWorkspace"]["name"] == name), None)
+        for want, have in here:
+            if not want["floating"]:
+                continue
+            put(have)
+            ref = window_ref(have)
+            dispatch("window.float", action="on", window=ref)
+            if place:
+                width, height = logical_size(place)
+                x, y, w, h = fractions(want)
+                dispatch("window.resize", x=round(w * width), y=round(h * height), window=ref)
+                dispatch("window.move", x=place["x"] + round(x * width), y=place["y"] + round(y * height), window=ref)
+
+    for want, have in placed:
+        if want["pinned"] and not have["pinned"]:
+            dispatch("window.pin", window=window_ref(have))
+        if want["fullscreen"] and not same_place(want, have):
+            dispatch("window.fullscreen", mode="fullscreen" if want["fullscreen"] >= 2 else "maximized",
+                     action="set", window=window_ref(have))
+
+    # Show the workspaces that were showing, and end on the monitor in use.
+    showing = [w for w in layout["workspaces"] if w["visible"] and not w["name"].startswith("special:")]
+    for workspace in sorted(showing, key=lambda w: monitor_for(w) == focused):
+        dispatch("focus", workspace=workspace_ref(workspace["name"]))
+    if focused and focused not in [monitor_for(w) for w in showing]:
+        dispatch("focus", monitor=focused)
+
+
+def notify(headline, body):
+    # Drawn by the notification card, which may read markup.
+    body = re.sub("[<>&]", " ", body)
+    subprocess.run(["omarchy-notification-send", "-g", "\U000f0574", headline, body],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False)
+
+
+def app_name(window):
+    entry = (window.get("launch") or {}).get("desktop")
+    for directory in desktop_dirs() if entry else []:
+        if name := read_entry(directory / entry).get("Desktop Entry", {}).get("Name"):
+            return name
+    return window["class"]
+
+
+def unpark(origins):
+    """Nothing may stay hidden, whatever went wrong."""
+    for client in query("clients"):
+        if client["workspace"]["name"] == PARKING:
+            home = origins.get(client["address"]) or query("activeworkspace")["name"]
+            dispatch("window.move", workspace=workspace_ref(home), follow=False, window=window_ref(client))
+
+
+def load(layout):
+    saved = layout["windows"]
+    modes = {w["name"]: w["mode"] for w in layout["workspaces"]}
+    pairs, now = open_missing(saved, modes)
+    try:
+        arrange(layout, pairs, now)
+    finally:
+        unpark({w["address"]: w["workspace"] for w in now})
+    return sorted({app_name(w) for i, w in enumerate(saved) if i not in pairs})
+
+
+# --- The file ---------------------------------------------------------------------
+
+def read_store():
+    try:
+        data = json.loads(STORE.read_text())
+        layouts = data["layouts"]
+        for layout in layouts:
+            layout["id"], layout["name"], layout["windows"], layout["workspaces"]
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise LayoutError(f"Can't read {STORE}: {error}") from error
+    return layouts
+
+
+def write_store(layouts):
+    STORE.parent.mkdir(parents=True, exist_ok=True)
+    # Written through a link, so a file kept in a dotfiles repo stays there.
+    target = STORE.resolve()
+    if target.exists():
+        backup = STORE.with_name(STORE.name + ".bak")
+        backup.touch(0o600)
+        backup.write_bytes(target.read_bytes())
+    # Window titles and commands are private, and mkstemp's files are too.
+    handle, temporary = tempfile.mkstemp(dir=target.parent, prefix=".layouts.")
+    try:
+        with os.fdopen(handle, "w") as file:
+            json.dump({"version": 1, "layouts": layouts}, file, indent=2, ensure_ascii=False)
+            file.write("\n")
+        os.replace(temporary, target)
+    except BaseException:
+        os.unlink(temporary)
+        raise
+
+
+@contextmanager
+def locked(name, wait):
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir())
+    with open(runtime / f"iwonderdesigns.layout.{name}.lock", "w") as file:
+        try:
+            fcntl.flock(file, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        except BlockingIOError as error:
+            raise LayoutError("A layout is already loading") from error
+        yield
+
+
+def captured():
+    now = snapshot()
+    if not now["windows"]:
+        raise LayoutError("No windows to save")
+    pids = [w["pid"] for w in now["windows"]]
+    for window in now["windows"]:
+        window["launch"] = launch_info(window, pids.count(window["pid"]) > 1)
+        del window["address"], window["pid"]
+    return now
+
+
+def clean(text, limit):
+    return " ".join("".join(c if c.isprintable() else " " for c in text).split())[:limit]
+
+
+def find(layouts, layout_id):
+    for layout in layouts:
+        if layout["id"] == layout_id:
+            return layout
+    raise LayoutError("That layout no longer exists")
+
+
+def named(args):
+    name = clean(args[0], NAME_MAX)
+    if not name:
+        raise LayoutError("A layout needs a name")
+    return {"name": name, "description": clean(args[1] if len(args) > 1 else "", DESCRIPTION_MAX)}
+
+
+def status():
+    layouts = read_store()
+    active = active_ids(layouts, snapshot()) if layouts else set()
+    return {"ok": True, "layouts": [
+        {"id": layout["id"], "name": str(layout["name"]), "description": str(layout.get("description") or ""),
+         "windows": len(layout["windows"]), "workspaces": len(layout["workspaces"]),
+         "active": layout["id"] in active} for layout in layouts]}
+
+
+def run(argv):
+    command, args = (argv[0], argv[1:]) if argv else ("", [])
+    needs = {"status": 0, "save": 1, "update": 1, "edit": 2, "delete": 1, "load": 1}
+    if command not in needs or len(args) < needs[command]:
+        raise LayoutError(__doc__.strip())
+    if command == "load":
+        headlines = args[1:3] if len(args) >= 3 else None
+        try:
+            with locked("load", wait=False):
+                missing = load(find(read_store(), args[0]))
+        except Exception as error:
+            if headlines:
+                notify(headlines[1], str(error))
+            raise
+        if missing and headlines:
+            notify(headlines[0], ", ".join(missing))
+        return {"ok": True, "missing": missing}
+    if command != "status":
+        with locked("store", wait=True):
+            layouts = read_store()
+            if command == "save":
+                layouts.append({"id": uuid.uuid4().hex[:12], **named(args), **captured()})
+            elif command == "update":
+                find(layouts, args[0]).update(captured())
+            elif command == "edit":
+                find(layouts, args[0]).update(named(args[1:]))
+            else:
+                layouts.remove(find(layouts, args[0]))
+            write_store(layouts)
+    return status()
+
+
+def main():
+    try:
+        print(json.dumps(run(sys.argv[1:])))
+    except (LayoutError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        print(json.dumps({"ok": False, "error": str(error) or type(error).__name__}))
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

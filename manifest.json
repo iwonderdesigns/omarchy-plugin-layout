@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "iwonderdesigns.layout",
+  "name": "Layouts",
+  "version": "1.0.0",
+  "author": "iwonderdesigns",
+  "description": "Saves window arrangements and switches between them",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "Layouts",
+    "description": "Saves window arrangements and switches between them",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "left"
+  }
+}
