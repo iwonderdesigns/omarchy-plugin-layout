@@ -2,8 +2,10 @@
 """Save and restore window arrangements on Hyprland.
 
   layouts.py status                       the saved layouts, and which is on screen
-  layouts.py save NAME [DESCRIPTION]      save the windows as a new layout
-  layouts.py update ID                    save the windows over a layout
+  layouts.py save NAME [DESCRIPTION [SETUP_NAME]]
+                                         save the windows as a new layout
+  layouts.py update ID [SETUP_NAME]        save the windows over a layout
+  layouts.py setup-name NAME              name or rename the current monitor setup
   layouts.py edit ID NAME [DESCRIPTION]   rename a layout
   layouts.py delete ID
   layouts.py load ID [MISSING FAILED]     put the windows back, opening missing apps;
@@ -128,7 +130,8 @@ def snapshot():
                             "visible": name in visible}
     for name, workspace in workspaces.items():
         workspace["mode"] = modes.get(name, "dwindle")
-    return {"windows": windows, "workspaces": list(workspaces.values())}
+    return {"windows": windows, "workspaces": list(workspaces.values()),
+            "monitorFingerprint": sorted(monitors)}
 
 
 # --- Comparing ----------------------------------------------------------------
@@ -557,20 +560,35 @@ def load(layout):
 
 # --- The file ---------------------------------------------------------------------
 
-def read_store():
+def read_data():
     try:
         data = json.loads(STORE.read_text())
         layouts = data["layouts"]
         for layout in layouts:
             layout["id"], layout["name"], layout["windows"], layout["workspaces"]
+        setups = data.get("monitorSetups", [])
+        for setup in setups:
+            setup["id"], setup["name"]
+            fingerprint = setup["fingerprint"]
+            if not isinstance(fingerprint, list) or not all(type(n) is int for n in fingerprint):
+                raise ValueError("Invalid monitor fingerprint")
+            if fingerprint != sorted(set(fingerprint)):
+                raise ValueError("Invalid monitor fingerprint")
     except FileNotFoundError:
-        return []
+        return {"layouts": [], "monitorSetups": []}
     except (OSError, ValueError, KeyError, TypeError) as error:
         raise LayoutError(f"Can't read {STORE}: {error}") from error
-    return layouts
+    return {**data, "monitorSetups": setups}
 
 
-def write_store(layouts):
+def read_store():
+    return read_data()["layouts"]
+
+
+def write_store(layouts, setups=None):
+    data = read_data()
+    data.update(version=2, layouts=layouts,
+                monitorSetups=data["monitorSetups"] if setups is None else setups)
     STORE.parent.mkdir(parents=True, exist_ok=True)
     # Written through a link, so a file kept in a dotfiles repo stays there.
     target = STORE.resolve()
@@ -582,7 +600,7 @@ def write_store(layouts):
     handle, temporary = tempfile.mkstemp(dir=target.parent, prefix=".layouts.")
     try:
         with os.fdopen(handle, "w") as file:
-            json.dump({"version": 1, "layouts": layouts}, file, indent=2, ensure_ascii=False)
+            json.dump(data, file, indent=2, ensure_ascii=False)
             file.write("\n")
         os.replace(temporary, target)
     except BaseException:
@@ -630,18 +648,42 @@ def named(args):
     return {"name": name, "description": clean(args[1] if len(args) > 1 else "", DESCRIPTION_MAX)}
 
 
+def setup_for(setups, fingerprint, name=""):
+    setup = next((s for s in setups if s["fingerprint"] == fingerprint), None)
+    if setup:
+        return setup
+    name = clean(name, NAME_MAX) or ("Monitors " + ", ".join(map(str, fingerprint)))
+    if any(s["name"].casefold() == name.casefold() for s in setups):
+        raise LayoutError("That monitor setup name is already used by a different setup")
+    setup = {"id": uuid.uuid4().hex[:12], "name": name, "fingerprint": fingerprint}
+    setups.append(setup)
+    return setup
+
+
 def status():
-    layouts = read_store()
-    active = active_ids(layouts, snapshot()) if layouts else set()
+    data = read_data()
+    layouts, setups = data["layouts"], data["monitorSetups"]
+    now = snapshot()
+    fingerprint = now["monitorFingerprint"]
+    by_id = {s["id"]: s for s in setups}
+    current = next((s for s in setups if s["fingerprint"] == fingerprint), None)
+    matching = [layout for layout in layouts
+                if (setup := by_id.get(layout.get("monitorSetup")))
+                and setup["fingerprint"] == fingerprint]
+    active = active_ids(matching, now)
     return {"ok": True, "layouts": [
         {"id": layout["id"], "name": str(layout["name"]), "description": str(layout.get("description") or ""),
          "windows": len(layout["windows"]), "workspaces": len(layout["workspaces"]),
-         "active": layout["id"] in active} for layout in layouts]}
+         "monitorSetup": by_id.get(layout.get("monitorSetup")),
+         "monitorMatch": (by_id[layout["monitorSetup"]]["fingerprint"] == fingerprint
+                          if layout.get("monitorSetup") in by_id else None),
+         "active": layout["id"] in active} for layout in layouts],
+        "currentMonitorSetup": current, "monitorFingerprint": fingerprint}
 
 
 def run(argv):
     command, args = (argv[0], argv[1:]) if argv else ("", [])
-    needs = {"status": 0, "save": 1, "update": 1, "edit": 2, "delete": 1, "load": 1}
+    needs = {"status": 0, "save": 1, "update": 1, "edit": 2, "delete": 1, "load": 1, "setup-name": 1}
     if command not in needs or len(args) < needs[command]:
         raise LayoutError(__doc__.strip())
     if command == "load":
@@ -658,16 +700,31 @@ def run(argv):
         return {"ok": True, "missing": missing}
     if command != "status":
         with locked("store", wait=True):
-            layouts = read_store()
+            data = read_data()
+            layouts, setups = data["layouts"], data["monitorSetups"]
             if command == "save":
-                layouts.append({"id": uuid.uuid4().hex[:12], **named(args), **captured()})
+                names = named(args)
+                now = captured()
+                setup = setup_for(setups, now.pop("monitorFingerprint"), args[2] if len(args) > 2 else "")
+                layouts.append({"id": uuid.uuid4().hex[:12], **names, **now, "monitorSetup": setup["id"]})
             elif command == "update":
-                find(layouts, args[0]).update(captured())
+                layout = find(layouts, args[0])
+                now = captured()
+                setup = setup_for(setups, now.pop("monitorFingerprint"), args[1] if len(args) > 1 else "")
+                layout.update(**now, monitorSetup=setup["id"])
             elif command == "edit":
                 find(layouts, args[0]).update(named(args[1:]))
+            elif command == "setup-name":
+                name = clean(args[0], NAME_MAX)
+                if not name:
+                    raise LayoutError("A monitor setup needs a name")
+                fingerprint = snapshot()["monitorFingerprint"]
+                if any(s["name"].casefold() == name.casefold() and s["fingerprint"] != fingerprint for s in setups):
+                    raise LayoutError("That monitor setup name is already used by a different setup")
+                setup_for(setups, fingerprint, name)["name"] = name
             else:
                 layouts.remove(find(layouts, args[0]))
-            write_store(layouts)
+            write_store(layouts, setups)
     return status()
 
 

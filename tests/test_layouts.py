@@ -109,9 +109,10 @@ class Store(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.file = Path(directory.name) / "deep/layouts.json"
-        now = {"windows": [window("a", LEFT, address="0x1", pid=1)], "workspaces": arrangement(window("a", LEFT))["workspaces"]}
+        self.now = {"windows": [window("a", LEFT, address="0x1", pid=1)],
+                    "workspaces": arrangement(window("a", LEFT))["workspaces"], "monitorFingerprint": [0, 1]}
         for patch in (mock.patch.object(L, "STORE", self.file), mock.patch.object(L, "launch_info", return_value={}),
-                      mock.patch.object(L, "snapshot", side_effect=lambda: json.loads(json.dumps(now)))):
+                      mock.patch.object(L, "snapshot", side_effect=lambda: json.loads(json.dumps(self.now)))):
             patch.start()
             self.addCleanup(patch.stop)
 
@@ -135,6 +136,127 @@ class Store(unittest.TestCase):
         with self.assertRaises(L.LayoutError):
             L.run(["save", "x"])
         self.assertEqual(self.file.read_text(), "{ not json")
+
+    def test_layouts_share_a_named_setup_and_can_share_layout_names(self):
+        first = L.run(["save", "Coding", "", "Home desk"])["layouts"][0]
+        second = L.run(["save", "Coding"])["layouts"][1]
+        self.assertEqual(first["monitorSetup"], second["monitorSetup"])
+        self.assertEqual(first["monitorSetup"]["name"], "Home desk")
+        self.assertTrue(first["monitorMatch"])
+        self.assertEqual(len(L.read_data()["monitorSetups"]), 1)
+        L.run(["setup-name", "  My\n desk  "])
+        self.assertEqual([l["monitorSetup"]["name"] for l in L.status()["layouts"]], ["My desk", "My desk"])
+        self.assertEqual(L.read_data()["monitorSetups"][0]["fingerprint"], [0, 1])
+
+    def test_update_reassociates_only_its_layout_and_resyncs_windows(self):
+        first = L.run(["save", "Coding", "", "Home desk"])["layouts"][0]
+        second = L.run(["save", "Meetings"])["layouts"][1]
+        original = L.read_data()["monitorSetups"][0].copy()
+        self.now["monitorFingerprint"] = [0]
+        mismatched = L.status()["layouts"]
+        self.assertTrue(all(l["monitorMatch"] is False and not l["active"] for l in mismatched))
+        self.now["windows"][0]["rect"] = RIGHT
+        updated = L.run(["update", first["id"], "Laptop"])["layouts"]
+        self.assertEqual(updated[0]["monitorSetup"]["name"], "Laptop")
+        self.assertTrue(updated[0]["monitorMatch"])
+        self.assertTrue(updated[0]["active"])
+        self.assertFalse(updated[1]["monitorMatch"])
+        self.assertEqual(updated[1]["monitorSetup"], second["monitorSetup"])
+        self.assertEqual(L.read_store()[0]["windows"][0]["rect"], RIGHT)
+        self.assertEqual(L.read_data()["monitorSetups"][0], original)
+        self.now["monitorFingerprint"] = [0, 1]
+        L.run(["update", first["id"]])
+        self.assertEqual(len(L.read_data()["monitorSetups"]), 2)
+        self.assertEqual(L.status()["layouts"][0]["monitorSetup"], original)
+
+    def test_changed_ids_with_same_count_are_a_mismatch(self):
+        L.run(["save", "Coding"])
+        self.now["monitorFingerprint"] = [0, 2]
+        self.assertFalse(L.status()["layouts"][0]["monitorMatch"])
+        self.assertIsNone(L.status()["currentMonitorSetup"])
+        self.now["monitorFingerprint"] = [0, 1, 2]
+        self.assertFalse(L.status()["layouts"][0]["monitorMatch"])
+
+    def test_resolution_change_keeps_the_setup_and_normalized_active_state(self):
+        L.run(["save", "Coding", "", "Home desk"])
+        self.now["windows"][0]["screen"] = [3840, 2160]
+        self.now["windows"][0]["rect"] = [n * 2 for n in LEFT]
+        saved = L.status()["layouts"][0]
+        self.assertTrue(saved["monitorMatch"])
+        self.assertTrue(saved["active"])
+        self.assertEqual(saved["monitorSetup"]["name"], "Home desk")
+
+    def test_legacy_layout_is_unknown_until_updated_and_stays_loadable(self):
+        legacy = arrangement(window("a", LEFT))
+        self.file.parent.mkdir(parents=True)
+        self.file.write_text(json.dumps({"version": 1, "layouts": [legacy]}))
+        status = L.status()["layouts"][0]
+        self.assertIsNone(status["monitorMatch"])
+        self.assertIsNone(status["monitorSetup"])
+        self.assertFalse(status["active"])
+        with mock.patch.object(L, "load", return_value=[]) as load:
+            self.assertTrue(L.run(["load", "x"])["ok"])
+            load.assert_called_once_with(legacy)
+        edited = L.run(["edit", "x", "Renamed"])["layouts"][0]
+        self.assertIsNone(edited["monitorMatch"])
+        updated = L.run(["update", "x", "Home desk"])["layouts"][0]
+        self.assertTrue(updated["monitorMatch"])
+        self.assertEqual(updated["monitorSetup"]["name"], "Home desk")
+        self.assertEqual(json.loads(self.file.with_name("layouts.json.bak").read_text())["layouts"][0]["name"], "Renamed")
+
+    def test_rename_and_edit_do_not_change_associations_or_fingerprints(self):
+        layout = L.run(["save", "Coding", "", "Home desk"])["layouts"][0]
+        self.now["monitorFingerprint"] = [0]
+        L.run(["setup-name", "Laptop"])
+        edited = L.run(["edit", layout["id"], "Work"])["layouts"][0]
+        self.assertEqual(edited["monitorSetup"], layout["monitorSetup"])
+        self.assertFalse(edited["monitorMatch"])
+        L.run(["setup-name", "Travel"])
+        self.assertEqual(L.status()["layouts"][0]["monitorSetup"], layout["monitorSetup"])
+
+    def test_duplicate_setup_name_does_not_overwrite_store(self):
+        L.run(["save", "Coding", "", "Home desk"])
+        before = self.file.read_bytes()
+        self.now["monitorFingerprint"] = [0]
+        for args in (["save", "Other", "", "home DESK"], ["setup-name", "home desk"], ["update", L.read_store()[0]["id"], "HOME DESK"]):
+            with self.assertRaises(L.LayoutError):
+                L.run(args)
+            self.assertEqual(self.file.read_bytes(), before)
+        for name in ("", " \n "):
+            with self.assertRaises(L.LayoutError):
+                L.run(["setup-name", name])
+
+    def test_mismatched_layout_remains_loadable(self):
+        saved = L.run(["save", "Coding"])["layouts"][0]
+        self.now["monitorFingerprint"] = [0]
+        with mock.patch.object(L, "load", return_value=[]) as load:
+            self.assertTrue(L.run(["load", saved["id"]])["ok"])
+            self.assertEqual(load.call_args[0][0]["monitorSetup"], saved["monitorSetup"]["id"])
+
+    def test_missing_setup_reference_is_unknown(self):
+        L.run(["save", "Coding"])
+        data = L.read_data()
+        data["layouts"][0]["monitorSetup"] = "missing"
+        L.write_store(data["layouts"])
+        self.assertIsNone(L.status()["layouts"][0]["monitorMatch"])
+
+
+class Monitors(unittest.TestCase):
+    def test_snapshot_fingerprint_includes_empty_monitors_and_ignores_other_fields(self):
+        monitors = [
+            {"id": 1, "name": "B", "activeWorkspace": {"name": "11"}, "width": 1920, "height": 1080, "scale": 1},
+            {"id": 0, "name": "A", "activeWorkspace": {"name": "1"}, "width": 1920, "height": 1080, "scale": 1},
+        ]
+        def query(what):
+            return monitors if what == "monitors" else []
+        with mock.patch.object(L, "query", side_effect=query):
+            self.assertEqual(L.snapshot()["monitorFingerprint"], [0, 1])
+            monitors.reverse()
+            monitors[0].update(width=3840, height=2160, scale=2, transform=1, x=-1080, y=200,
+                               name="renamed", description="replacement")
+            self.assertEqual(L.snapshot()["monitorFingerprint"], [0, 1])
+            monitors.pop()
+            self.assertEqual(L.snapshot()["monitorFingerprint"], [0])
 
 
 if __name__ == "__main__":

@@ -15,12 +15,14 @@ BarWidget {
 
   readonly property string helper: decodeURIComponent(String(Qt.resolvedUrl("scripts/layouts.py")).replace(/^file:\/\//, ""))
   property var layouts: []
+  property var currentMonitorSetup: null
   property string error: ""
 
   // "" shows the list, "new" the form for a new layout, an id that layout's.
   property string editing: ""
   property string confirming: ""
   property string updated: ""
+  property string pendingUpdate: ""
   property int cursor: -1
 
   property bool popupOpen: false
@@ -34,6 +36,7 @@ BarWidget {
     editing = ""
     confirming = ""
     updated = ""
+    pendingUpdate = ""
     error = ""
     cursor = -1
     refresh()
@@ -51,7 +54,10 @@ BarWidget {
     var reply
     try { reply = JSON.parse(text) } catch (e) { return false }
     error = reply.ok ? "" : String(reply.error)
-    if (reply.ok) layouts = reply.layouts
+    if (reply.ok) {
+      layouts = reply.layouts
+      currentMonitorSetup = reply.currentMonitorSetup || null
+    }
     return reply.ok === true
   }
 
@@ -69,7 +75,16 @@ BarWidget {
   }
 
   function update(id) {
-    change(["update", id], function() {
+    if (!currentMonitorSetup) {
+      editSetup(id)
+      return
+    }
+    saveUpdate(id, "")
+  }
+
+  function saveUpdate(id, setupName) {
+    change(["update", id, setupName], function() {
+      showList()
       updated = id
       updatedTimer.restart()
     })
@@ -86,6 +101,8 @@ BarWidget {
     var layout = layouts.find(function(l) { return l.id === id })
     confirming = ""
     error = ""
+    pendingUpdate = ""
+    setupField.text = ""
     nameField.text = layout ? layout.name : ""
     descriptionField.text = layout ? layout.description : ""
     descriptionField.cursorPosition = 0
@@ -94,15 +111,36 @@ BarWidget {
     nameField.selectAll()
   }
 
+  function editSetup(updateId) {
+    confirming = ""
+    error = ""
+    pendingUpdate = updateId
+    editing = "setup"
+    nameField.text = currentMonitorSetup ? currentMonitorSetup.name : ""
+    nameField.forceActiveFocus()
+    nameField.selectAll()
+  }
+
   function submit() {
     var name = nameField.text.trim()
     if (name === "") return
-    change((editing === "new" ? ["save"] : ["edit", editing]).concat([name, descriptionField.text.trim()]), showList)
+    if (editing === "setup") {
+      if (pendingUpdate !== "") saveUpdate(pendingUpdate, name)
+      else change(["setup-name", name], showList)
+      return
+    }
+    var args = (editing === "new" ? ["save"] : ["edit", editing]).concat([name, descriptionField.text.trim()])
+    if (editing === "new" && !currentMonitorSetup) {
+      if (setupField.text.trim() === "") return
+      args.push(setupField.text.trim())
+    }
+    change(args, showList)
   }
 
   function showList() {
     editing = ""
     confirming = ""
+    pendingUpdate = ""
     keys.forceActiveFocus()
   }
 
@@ -196,7 +234,8 @@ BarWidget {
           anchors.left: parent.left
           anchors.right: add.left
           anchors.verticalCenter: parent.verticalCenter
-          text: root.editing === "" ? strings.t("title") : root.editing === "new" ? strings.t("newTitle") : strings.t("editTitle")
+          text: root.editing === "" ? strings.t("title") : root.editing === "new" ? strings.t("newTitle")
+            : root.editing === "setup" ? strings.t("setupTitle") : strings.t("editTitle")
           font.pixelSize: Style.font.subtitle
           font.bold: true
         }
@@ -252,6 +291,33 @@ BarWidget {
             maximumLineCount: 4
           }
 
+          Item {
+            visible: root.editing === ""
+            width: parent.width
+            height: Math.max(setupLabel.implicitHeight, setupAction.height)
+
+            PlainText {
+              id: setupLabel
+              anchors.left: parent.left
+              anchors.right: setupAction.left
+              anchors.rightMargin: Style.space(8)
+              anchors.verticalCenter: parent.verticalCenter
+              text: root.currentMonitorSetup ? strings.t("currentSetup").arg(root.currentMonitorSetup.name)
+                : strings.t("unnamedSetup")
+              font.pixelSize: Style.font.bodySmall
+              wrapMode: Text.Wrap
+            }
+            PanelActionButton {
+              id: setupAction
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              iconText: "󰲶"
+              tooltipText: strings.t("nameSetup")
+              foreground: Commons.Color.popups.text
+              onClicked: root.editSetup("")
+            }
+          }
+
           Column {
             visible: root.editing !== ""
             width: parent.width
@@ -260,23 +326,45 @@ BarWidget {
             TextField {
               id: nameField
               width: parent.width
-              placeholderText: strings.t("name")
+              placeholderText: root.editing === "setup" ? strings.t("setupName") : strings.t("name")
               maximumLength: 60
               foreground: Commons.Color.popups.text
               onAccepted: root.submit()
               Keys.onEscapePressed: root.showList()
-              KeyNavigation.tab: descriptionField
+              KeyNavigation.tab: root.editing === "setup" ? cancelButton : descriptionField
             }
             TextField {
               id: descriptionField
+              visible: root.editing !== "setup"
               width: parent.width
               placeholderText: strings.t("description")
               maximumLength: 200
               foreground: Commons.Color.popups.text
               onAccepted: root.submit()
               Keys.onEscapePressed: root.showList()
-              KeyNavigation.tab: cancelButton
+              KeyNavigation.tab: setupField.visible ? setupField : cancelButton
               KeyNavigation.backtab: nameField
+            }
+            TextField {
+              id: setupField
+              visible: root.editing === "new" && !root.currentMonitorSetup
+              width: parent.width
+              placeholderText: strings.t("setupName")
+              maximumLength: 60
+              foreground: Commons.Color.popups.text
+              onAccepted: root.submit()
+              Keys.onEscapePressed: root.showList()
+              KeyNavigation.tab: cancelButton
+              KeyNavigation.backtab: descriptionField
+            }
+            PlainText {
+              visible: root.editing === "setup" || root.editing === "new"
+              width: parent.width
+              text: root.editing === "setup" ? strings.t("setupHelp")
+                : root.currentMonitorSetup ? strings.t("currentSetup").arg(root.currentMonitorSetup.name) : strings.t("newSetupHelp")
+              font.pixelSize: Style.font.bodySmall
+              opacity: 0.75
+              wrapMode: Text.Wrap
             }
             Row {
               anchors.right: parent.right
@@ -296,6 +384,7 @@ BarWidget {
                 text: strings.t("save")
                 foreground: Commons.Color.popups.text
                 enabled: nameField.text.trim() !== "" && !changer.running
+                  && !(root.editing === "new" && !root.currentMonitorSetup && setupField.text.trim() === "")
                 opacity: enabled ? 1 : 0.5
                 focusable: true
                 bordered: true
@@ -322,6 +411,7 @@ BarWidget {
               required property var modelData
               required property int index
               readonly property bool active: modelData.active === true
+              readonly property bool monitorMismatch: modelData.monitorMatch === false
               readonly property bool confirm: root.confirming === modelData.id
 
               width: body.width
@@ -375,6 +465,18 @@ BarWidget {
                   opacity: 0.75
                   wrapMode: Text.Wrap
                   maximumLineCount: 2
+                }
+                PlainText {
+                  visible: !row.confirm
+                  width: parent.width
+                  text: !row.modelData.monitorSetup ? strings.t("unknownSetup")
+                    : row.monitorMismatch ? strings.t("differentSetup").arg(row.modelData.monitorSetup.name)
+                    : row.modelData.monitorSetup.name
+                  color: row.monitorMismatch ? Commons.Color.urgent : Commons.Color.popups.text
+                  font.pixelSize: Style.font.bodySmall
+                  opacity: row.monitorMismatch ? 1 : 0.75
+                  wrapMode: Text.Wrap
+                  maximumLineCount: 3
                 }
                 PlainText {
                   visible: !row.confirm

@@ -19,6 +19,25 @@ Click the icon in the bar, then:
 - **Click a layout** to switch to it. The one on screen now is highlighted.
 - The buttons on the right of each layout **update** it to the current windows, **delete** it (after asking), and **edit** its name and description.
 
+### Monitor setups
+
+Each layout belongs to one named monitor setup, such as **Laptop**, **Home desk**, or **Office**. A setup's fingerprint is the sorted list of all connected numeric Hyprland monitor IDs, including monitors with no windows. Only changing the IDs or monitor count changes the setup; resolution, scaling, rotation, position, and monitor query order do not.
+
+![Layouts with their monitor setups, one for a different setup](docs/screenshots/monitor-setups-dropdown.png)
+
+The card shows the current setup above the layouts. Use its edit button to name or rename it. Setup names are shared by every layout associated with that setup, and must be unique (ignoring case).
+
+Saving a layout reuses the current setup, or asks for a setup name if it is new. **Update** saves the current windows and associates that layout with the current setup, asking for a name if needed. It never changes another setup's fingerprint or another layout's association.
+
+![Naming a new setup while saving a layout](docs/screenshots/monitor-setup-save.png)
+![Naming the current setup](docs/screenshots/monitor-setup-update.png)
+
+A layout for another setup shows **Different monitor setup**, and older layouts show **Monitor setup not recorded** until updated. Both remain loadable, but neither is marked active. Editing only the layout's name or description does not change its monitor association.
+
+![Layouts saved for other monitor setups](docs/screenshots/monitor-setups-mismatch.png)
+
+You can save separate layouts with the same name for different setups. Numeric IDs identify Hyprland's monitor slots, not physical displays: a replacement retaining the same ID counts as the same setup. Plugging in a monitor does not automatically load a layout.
+
 With the keyboard: Up and Down choose, Enter switches, Delete deletes (Enter confirms), Escape closes.
 
 To open the card with a key, bind it to:
@@ -49,6 +68,8 @@ Switching to a layout:
 
 Layouts are in `~/.config/omarchy/layouts.json`, readable only by you, with the version before the last change in `layouts.json.bak`. It contains window titles. If an app opens the wrong way, correct its `launch` there: either `"desktop"`, the name of a desktop entry, or `"command"`, a list of arguments.
 
+The version 2 file keeps shared `monitorSetups` records (`id`, `name`, `fingerprint`), and each layout references one with `monitorSetup`. Version 1 layouts remain readable and gain an association only when updated.
+
 The widget makes no network requests.
 
 ## Development
@@ -59,6 +80,8 @@ omarchy plugin validate .
 ```
 
 `tests/hyprland.py` moves real windows, so it runs only inside an empty nested Hyprland. `scripts/layouts.py` also works from a terminal; run it without arguments for its commands.
+
+From the CLI, `save NAME DESCRIPTION SETUP_NAME` and `update ID SETUP_NAME` name a previously unknown setup. Omitting the setup name preserves the original command forms and creates a default name such as `Monitors 0, 1` if needed. `setup-name NAME` names or renames only the current setup.
 
 ## License
 
