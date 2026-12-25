@@ -277,5 +277,70 @@ class Monitors(unittest.TestCase):
             self.assertEqual(L.snapshot()["monitorFingerprint"], [0])
 
 
+class Loading(unittest.TestCase):
+    """Loads against a made-up desktop, where arranging puts matched windows in place."""
+
+    def load(self, layout, frames, launched=True, obeys=True):
+        self.clock, self.frame, self.arranged = 0.0, 0, []
+
+        def state():
+            now = frames[min(self.frame, len(frames) - 1)]
+            for w in now:
+                if obeys and w["address"] in self.placed:
+                    w.update(self.placed[w["address"]])
+            return {"windows": [dict(w) for w in now],
+                    "workspaces": [{"name": n, "monitor": "A"} for n in {w["workspace"] for w in now}]}
+
+        def sleep(seconds):
+            self.clock += seconds
+            self.frame += 1
+
+        def arrange(_, pairs, now):
+            self.arranged.append([now[j]["address"] for j in pairs.values()])
+            for i, j in pairs.items():
+                want = layout["windows"][i]
+                self.placed[now[j]["address"]] = {"workspace": want["workspace"], "rect": want["rect"]}
+
+        self.placed = {}
+        first = state()["windows"]
+        pairs = L.match(layout["windows"], first, {}, prefer_title=True)
+        with mock.patch.multiple(L, snapshot=state, arrange=arrange, unpark=mock.DEFAULT,
+                                 open_missing=lambda *_: (pairs, first, launched),
+                                 query=lambda _: [{"name": "A", "description": ""}]), \
+             mock.patch.object(L.time, "sleep", sleep), \
+             mock.patch.object(L.time, "monotonic", lambda: self.clock):
+            return L.load(layout)
+
+    def test_a_splash_replaced_by_the_real_window_is_placed_again(self):
+        layout = arrangement(window("slack", LEFT, "5"))
+        splash, real = window("slack", RIGHT, "1", address="s"), window("slack", RIGHT, "1", address="r")
+        self.assertEqual(self.load(layout, [[splash]] * 3 + [[]] * 3 + [[real]]), [])
+        self.assertEqual(self.arranged, [["s"], ["r"]])
+
+    def test_a_late_window_is_placed(self):
+        layout = arrangement(window("a", LEFT), window("b", RIGHT, "2"))
+        a, b = window("a", LEFT, address="a"), window("b", LEFT, address="b")
+        self.assertEqual(self.load(layout, [[a]] * 8 + [[a, b]]), [])
+        self.assertEqual(len(self.arranged), 2)
+
+    def test_a_good_load_is_arranged_once(self):
+        layout = arrangement(window("a", LEFT))
+        self.load(layout, [[window("a", RIGHT, "3", address="a")]], launched=False)
+        self.assertEqual(len(self.arranged), 1)
+        self.assertLess(self.clock, 1.5)
+
+    def test_a_window_that_wont_go_is_given_up_on(self):
+        layout = arrangement(window("a", LEFT))
+        self.load(layout, [[window("a", RIGHT, "3", address="a")]], obeys=False)
+        self.assertEqual(len(self.arranged), 1 + L.CORRECTIONS)
+
+    def test_the_wrong_monitor_is_misplaced(self):
+        layout = arrangement(window("a", LEFT))
+        now = {"windows": [window("a", LEFT)], "workspaces": [{"name": "1", "monitor": "B"}]}
+        monitors = [{"name": "A"}, {"name": "B"}]
+        self.assertTrue(L.misplaced(layout, {0: 0}, now, monitors))
+        self.assertFalse(L.misplaced(layout, {0: 0}, now, monitors[1:]))
+
+
 if __name__ == "__main__":
     unittest.main()

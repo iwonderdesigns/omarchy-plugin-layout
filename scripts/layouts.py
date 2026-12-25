@@ -33,10 +33,14 @@ STORE = Path(os.environ.get("OMARCHY_LAYOUTS_FILE") or CONFIG / "omarchy/layouts
 # Apps start in units of their own, so restarting the shell doesn't close them.
 LAUNCHER = shlex.split(os.environ.get("OMARCHY_LAYOUTS_LAUNCHER", "uwsm-app --"))
 LAUNCH_TIMEOUT = float(os.environ.get("OMARCHY_LAYOUTS_TIMEOUT", "20"))
+# Apps swap a splash for their real window, or move it, just after opening.
+SETTLE, SETTLE_LAUNCHED = 1.0, 6.0
+CORRECTIONS = 2
 
 PARKING = "special:layout-parking"
 FLOATING_MODE_TAG = "omarchy-floating-workspace"
 TOLERANCE = 0.02  # of the monitor's size
+MISPLACED = 0.1  # looser: gaps weigh differently at another scale
 NAME_MAX, DESCRIPTION_MAX = 60, 200
 SHELLS = {"bash", "zsh", "fish", "sh", "nu", "dash"}
 # Their flags for the directory to start in and for the window class.
@@ -142,7 +146,7 @@ def fractions(window):
     return [x / width, y / height, w / width, h / height]
 
 
-def same_place(saved, current, mode="dwindle"):
+def same_place(saved, current, mode="dwindle", tolerance=TOLERANCE):
     if saved["workspace"] != current["workspace"] or saved["fullscreen"] != current["fullscreen"]:
         return False
     if saved["workspace"].startswith("special:") or saved["fullscreen"]:
@@ -152,7 +156,7 @@ def same_place(saved, current, mode="dwindle"):
     a, b = fractions(saved), fractions(current)
     if mode == "scrolling" and not saved["floating"]:
         a, b = a[2:], b[2:]  # the strip scrolls, so only sizes hold still
-    return all(abs(p - q) <= TOLERANCE for p, q in zip(a, b))
+    return all(abs(p - q) <= tolerance for p, q in zip(a, b))
 
 
 def match(saved, current, modes, prefer_title):
@@ -382,14 +386,17 @@ def spare_workspace(near, used):
 
 
 def open_missing(saved, modes):
-    """Open the apps that have no window, and wait for them. Returns the pairs and the windows."""
+    """Open the apps that have no window, and wait for them.
+
+    Returns the pairs, the windows, and whether anything was opened.
+    """
     now = snapshot()["windows"]
     pairs = match(saved, now, modes, prefer_title=True)
     missing = [i for i in range(len(saved)) if i not in pairs]
     if not missing:
-        return pairs, now
+        return pairs, now, False
     running = {w["class"] for w in now}
-    waiting = False
+    waiting = False  # whether anything was opened
     for i in missing:
         waiting = launch(saved[i], saved[i]["class"] in running) or waiting
         running.add(saved[i]["class"])
@@ -398,7 +405,15 @@ def open_missing(saved, modes):
         time.sleep(0.2)
         now = snapshot()["windows"]
         pairs = match(saved, now, modes, prefer_title=True)
-    return pairs, now
+    return pairs, now, waiting
+
+
+def monitor_for(workspace, monitors):
+    """The name of the connected monitor a saved workspace belongs on."""
+    # A dock renames its connectors, so the monitor itself comes first.
+    by_description = {m["description"]: m["name"] for m in monitors if m.get("description")}
+    return by_description.get(workspace["description"]) or next(
+        (m["name"] for m in monitors if m["name"] == workspace["monitor"]), None)
 
 
 def arrange(layout, pairs, now):
@@ -407,14 +422,11 @@ def arrange(layout, pairs, now):
     state = snapshot()
     now_modes = {w["name"]: w["mode"] for w in state["workspaces"]}
     monitors = {m["name"]: m for m in query("monitors")}
-    by_description = {m.get("description"): m["name"] for m in monitors.values() if m.get("description")}
     focused = next((name for name, m in monitors.items() if m["focused"]), None)
     border = (query("getoption general:border_size") or {}).get("int", 0)
 
-    def monitor_for(workspace):
-        # A dock renames its connectors, so the monitor itself comes first.
-        return by_description.get(workspace["description"]) or (
-            workspace["monitor"] if workspace["monitor"] in monitors else None)
+    def home(workspace):
+        return monitor_for(workspace, monitors.values())
 
     placed = [(saved[i], now[j]) for i, j in pairs.items()]
     ours = {have["address"] for _, have in placed}
@@ -430,7 +442,7 @@ def arrange(layout, pairs, now):
     for workspace in layout["workspaces"]:
         name = workspace["name"]
         special = name.startswith("special:")
-        target = None if special else monitor_for(workspace)
+        target = None if special else home(workspace)
         here = [(want, have) for want, have in placed if want["workspace"] == name]
         if not here:
             continue
@@ -518,9 +530,9 @@ def arrange(layout, pairs, now):
 
     # Show the workspaces that were showing, and end on the monitor in use.
     showing = [w for w in layout["workspaces"] if w["visible"] and not w["name"].startswith("special:")]
-    for workspace in sorted(showing, key=lambda w: monitor_for(w) == focused):
+    for workspace in sorted(showing, key=lambda w: home(w) == focused):
         dispatch("focus", workspace=workspace_ref(workspace["name"]))
-    if focused and focused not in [monitor_for(w) for w in showing]:
+    if focused and focused not in [home(w) for w in showing]:
         dispatch("focus", monitor=focused)
 
 
@@ -547,14 +559,50 @@ def unpark(origins):
             dispatch("window.move", workspace=workspace_ref(home), follow=False, window=window_ref(client))
 
 
+def misplaced(layout, pairs, now, monitors):
+    """Whether any window that is open is clearly not where the layout has it."""
+    saved, windows = layout["windows"], now["windows"]
+    modes = {w["name"]: w["mode"] for w in layout["workspaces"]}
+    if not all(same_place(saved[i], windows[j], modes.get(saved[i]["workspace"], "dwindle"), MISPLACED)
+               for i, j in pairs.items()):
+        return True
+    current = {w["name"]: w["monitor"] for w in now["workspaces"]}
+    for workspace in layout["workspaces"]:
+        name = workspace["name"]
+        target = None if name.startswith("special:") else monitor_for(workspace, monitors)
+        if target and current.get(name, target) != target:
+            return True
+    return False
+
+
 def load(layout):
     saved = layout["windows"]
     modes = {w["name"]: w["mode"] for w in layout["workspaces"]}
-    pairs, now = open_missing(saved, modes)
-    try:
-        arrange(layout, pairs, now)
-    finally:
-        unpark({w["address"]: w["workspace"] for w in now})
+    deadline = time.monotonic() + LAUNCH_TIMEOUT
+    pairs, windows, launched = open_missing(saved, modes)
+
+    def place():
+        try:
+            arrange(layout, pairs, windows)
+        finally:
+            unpark({w["address"]: w["workspace"] for w in windows})
+
+    place()
+    # Watch for windows that were replaced, came late, or moved themselves.
+    settle = SETTLE_LAUNCHED if launched else SETTLE
+    until = time.monotonic() + settle
+    corrections, wrong = 0, False
+    while time.monotonic() < until or (launched and len(pairs) < len(saved) and time.monotonic() < deadline):
+        time.sleep(0.25)
+        now = snapshot()
+        windows = now["windows"]
+        pairs = match(saved, windows, modes, prefer_title=True)
+        was_wrong, wrong = wrong, misplaced(layout, pairs, now, query("monitors"))
+        # Twice in a row, so as not to act on a window in the middle of opening.
+        if wrong and was_wrong and corrections < CORRECTIONS:
+            place()
+            corrections, wrong = corrections + 1, False
+            until = time.monotonic() + settle
     return sorted({app_name(w) for i, w in enumerate(saved) if i not in pairs})
 
 

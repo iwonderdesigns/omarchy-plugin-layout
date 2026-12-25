@@ -54,7 +54,8 @@ Switching to a layout:
 
 - moves windows that are already open, and opens apps that aren't;
 - **never closes a window**. Tiled windows that aren't part of the layout, but are in the way on one of its workspaces, move to an empty workspace on the same monitor;
-- scales sizes to the monitor, if it has changed.
+- scales sizes to the monitor, if it has changed;
+- watches for a few seconds afterwards, and puts back windows that open late or move as their app starts.
 
 ## Limits
 
