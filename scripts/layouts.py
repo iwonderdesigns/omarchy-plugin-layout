@@ -671,6 +671,14 @@ def status():
                 if (setup := by_id.get(layout.get("monitorSetup")))
                 and setup["fingerprint"] == fingerprint]
     active = active_ids(matching, now)
+
+    def setup_order(layout):
+        setup = by_id.get(layout.get("monitorSetup"))
+        if not setup:
+            return (2, "", "")
+        return (0 if setup == current else 1, setup["name"].casefold(), setup["id"])
+
+    layouts.sort(key=setup_order)
     return {"ok": True, "layouts": [
         {"id": layout["id"], "name": str(layout["name"]), "description": str(layout.get("description") or ""),
          "windows": len(layout["windows"]), "workspaces": len(layout["workspaces"]),

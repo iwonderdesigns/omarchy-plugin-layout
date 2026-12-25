@@ -148,6 +148,24 @@ class Store(unittest.TestCase):
         self.assertEqual([l["monitorSetup"]["name"] for l in L.status()["layouts"]], ["My desk", "My desk"])
         self.assertEqual(L.read_data()["monitorSetups"][0]["fingerprint"], [0, 1])
 
+    def test_status_groups_layouts_without_reordering_the_store(self):
+        L.run(["save", "First", "", "Office"])
+        self.now["monitorFingerprint"] = [0]
+        L.run(["save", "Travel", "", "Laptop"])
+        self.now["monitorFingerprint"] = [0, 1]
+        L.run(["save", "Another"])
+        self.now["monitorFingerprint"] = [1]
+        L.run(["save", "Desk", "", "home"])
+        self.now["monitorFingerprint"] = [2]
+        L.run(["save", "Client", "", "Cabin"])
+        layouts = L.read_store()
+        layouts[1].pop("monitorSetup")
+        L.write_store(layouts)
+        self.now["monitorFingerprint"] = [0, 1]
+        self.assertEqual([l["name"] for l in L.status()["layouts"]],
+                         ["First", "Another", "Client", "Desk", "Travel"])
+        self.assertEqual(L.read_store(), layouts)
+
     def test_update_reassociates_only_its_layout_and_resyncs_windows(self):
         first = L.run(["save", "Coding", "", "Home desk"])["layouts"][0]
         second = L.run(["save", "Meetings"])["layouts"][1]

@@ -26,7 +26,7 @@
   "setupHelp": "This name is shared by layouts for these monitors. Updating a layout saves its current windows and associates it with this setup.",
   "newSetupHelp": "Name this monitor setup so you can recognize layouts saved for it.",
   "unknownSetup": "Monitor setup not recorded",
-  "differentSetup": "%1 · Different monitor setup",
+  "current": "Current",
   "missingTitle": "Some apps didn't open",
   "failed": "Couldn't switch layouts"
 }

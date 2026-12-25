@@ -55,7 +55,9 @@ BarWidget {
     try { reply = JSON.parse(text) } catch (e) { return false }
     error = reply.ok ? "" : String(reply.error)
     if (reply.ok) {
+      var selected = layouts[cursor]
       layouts = reply.layouts
+      if (selected) cursor = layouts.findIndex(function(layout) { return layout.id === selected.id })
       currentMonitorSetup = reply.currentMonitorSetup || null
     }
     return reply.ok === true
@@ -406,136 +408,169 @@ BarWidget {
           Repeater {
             model: root.editing === "" ? root.layouts : []
 
-            Rectangle {
+            Column {
               id: row
               required property var modelData
               required property int index
+              readonly property var setup: modelData.monitorSetup
               readonly property bool active: modelData.active === true
-              readonly property bool monitorMismatch: modelData.monitorMatch === false
               readonly property bool confirm: root.confirming === modelData.id
-
               width: body.width
-              height: Math.max(words.implicitHeight, actions.height) + Style.space(16)
-              radius: Style.cornerRadius
-              color: rowMouse.containsMouse || root.cursor === index ? Style.hoverFill
-                : active ? Style.selectedFillFor(Commons.Color.popups.text, Commons.Color.accent) : "transparent"
 
-              MouseArea {
-                id: rowMouse
-                anchors.fill: parent
-                enabled: !row.confirm
-                hoverEnabled: true
-                cursorShape: Qt.PointingHandCursor
-                onClicked: root.load(row.modelData.id)
-              }
-
-              // The mark of the layout that is on screen.
               Rectangle {
-                visible: row.active
-                anchors.left: parent.left
-                anchors.top: parent.top
-                anchors.bottom: parent.bottom
-                width: Style.space(3)
-                radius: Math.min(Style.cornerRadius, width / 2)
-                color: Commons.Color.accent
-              }
-
-              Column {
-                id: words
-                anchors.left: parent.left
-                anchors.leftMargin: Style.space(12)
-                anchors.right: row.confirm ? confirmActions.left : actions.left
-                anchors.rightMargin: Style.space(8)
-                anchors.verticalCenter: parent.verticalCenter
-                spacing: Style.space(2)
+                visible: row.index === 0 || row.setup?.id !== root.layouts[row.index - 1]?.monitorSetup?.id
+                width: parent.width
+                height: Math.max(setupName.implicitHeight, currentBadge.height) + Style.space(10)
+                radius: Style.cornerRadius
+                color: Util.alpha(Commons.Color.popups.text, 0.10)
 
                 PlainText {
-                  width: parent.width
-                  text: row.confirm ? strings.t("confirmDelete").arg(row.modelData.name) : row.modelData.name
-                  color: row.active && !row.confirm ? Commons.Color.accent : Commons.Color.popups.text
-                  font.bold: !row.confirm
-                  wrapMode: row.confirm ? Text.Wrap : Text.NoWrap
-                  maximumLineCount: row.confirm ? 3 : 1
-                }
-                PlainText {
-                  visible: text !== "" && !row.confirm
-                  width: parent.width
-                  text: row.modelData.description
+                  id: setupName
+                  anchors.left: parent.left
+                  anchors.leftMargin: Style.space(12)
+                  anchors.right: currentBadge.visible ? currentBadge.left : parent.right
+                  anchors.rightMargin: Style.space(10)
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: row.setup ? row.setup.name : strings.t("unknownSetup")
                   font.pixelSize: Style.font.bodySmall
-                  opacity: 0.75
+                  font.bold: true
                   wrapMode: Text.Wrap
-                  maximumLineCount: 2
                 }
-                PlainText {
-                  visible: !row.confirm
-                  width: parent.width
-                  text: !row.modelData.monitorSetup ? strings.t("unknownSetup")
-                    : row.monitorMismatch ? strings.t("differentSetup").arg(row.modelData.monitorSetup.name)
-                    : row.modelData.monitorSetup.name
-                  color: row.monitorMismatch ? Commons.Color.urgent : Commons.Color.popups.text
-                  font.pixelSize: Style.font.bodySmall
-                  opacity: row.monitorMismatch ? 1 : 0.75
-                  wrapMode: Text.Wrap
-                  maximumLineCount: 3
-                }
-                PlainText {
-                  visible: !row.confirm
-                  width: parent.width
-                  text: (row.active ? strings.t("active") + "  ·  " : "")
-                    + strings.tn("windows", row.modelData.windows).arg(Commons.I18n.formatNumber(row.modelData.windows))
-                  font.pixelSize: Style.font.caption
-                  opacity: 0.55
+
+                Rectangle {
+                  id: currentBadge
+                  visible: row.modelData.monitorMatch === true
+                  anchors.right: parent.right
+                  anchors.rightMargin: Style.space(8)
+                  anchors.verticalCenter: parent.verticalCenter
+                  width: badgeText.implicitWidth + Style.space(14)
+                  height: badgeText.implicitHeight + Style.space(4)
+                  radius: height / 2
+                  color: Commons.Color.accent
+
+                  PlainText {
+                    id: badgeText
+                    anchors.centerIn: parent
+                    text: strings.t("current")
+                    color: Commons.Color.background
+                    font.pixelSize: Style.font.caption
+                    font.bold: true
+                  }
                 }
               }
 
-              Row {
-                id: actions
-                visible: !row.confirm
-                anchors.right: parent.right
-                anchors.rightMargin: Style.space(8)
-                anchors.verticalCenter: parent.verticalCenter
-                spacing: Style.space(2)
+              Rectangle {
+                width: parent.width
+                height: Math.max(words.implicitHeight, actions.height) + Style.space(16)
+                radius: Style.cornerRadius
+                color: rowMouse.containsMouse || root.cursor === row.index ? Style.hoverFill
+                  : row.active ? Style.selectedFillFor(Commons.Color.popups.text, Commons.Color.accent) : "transparent"
 
-                PanelActionButton {
-                  iconText: root.updated === row.modelData.id ? "󰄬" : "󰑐"
-                  tooltipText: root.updated === row.modelData.id ? strings.t("updated") : strings.t("update")
-                  foreground: Commons.Color.popups.text
-                  onClicked: root.update(row.modelData.id)
+                MouseArea {
+                  id: rowMouse
+                  anchors.fill: parent
+                  enabled: !row.confirm
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: root.load(row.modelData.id)
                 }
-                PanelActionButton {
-                  iconText: "󰩺"
-                  tooltipText: strings.t("delete")
-                  foreground: Commons.Color.popups.text
-                  hoverColor: Commons.Color.urgent
-                  onClicked: root.confirming = row.modelData.id
-                }
-                PanelActionButton {
-                  iconText: "󰲶"
-                  tooltipText: strings.t("edit")
-                  foreground: Commons.Color.popups.text
-                  onClicked: root.edit(row.modelData.id)
-                }
-              }
 
-              Row {
-                id: confirmActions
-                visible: row.confirm
-                anchors.right: parent.right
-                anchors.rightMargin: Style.space(8)
-                anchors.verticalCenter: parent.verticalCenter
-                spacing: Style.space(6)
-
-                Button {
-                  text: strings.t("cancel")
-                  foreground: Commons.Color.popups.text
-                  bordered: true
-                  onClicked: root.confirming = ""
+                // The mark of the layout that is on screen.
+                Rectangle {
+                  visible: row.active
+                  anchors.left: parent.left
+                  anchors.top: parent.top
+                  anchors.bottom: parent.bottom
+                  width: Style.space(3)
+                  radius: Math.min(Style.cornerRadius, width / 2)
+                  color: Commons.Color.accent
                 }
-                Button {
-                  text: strings.t("delete")
-                  foreground: Commons.Color.urgent
-                  bordered: true
-                  onClicked: root.remove(row.modelData.id)
+
+                Column {
+                  id: words
+                  anchors.left: parent.left
+                  anchors.leftMargin: Style.space(12)
+                  anchors.right: row.confirm ? confirmActions.left : actions.left
+                  anchors.rightMargin: Style.space(8)
+                  anchors.verticalCenter: parent.verticalCenter
+                  spacing: Style.space(2)
+
+                  PlainText {
+                    width: parent.width
+                    text: row.confirm ? strings.t("confirmDelete").arg(row.modelData.name) : row.modelData.name
+                    color: row.active && !row.confirm ? Commons.Color.accent : Commons.Color.popups.text
+                    font.bold: !row.confirm
+                    wrapMode: row.confirm ? Text.Wrap : Text.NoWrap
+                    maximumLineCount: row.confirm ? 3 : 1
+                  }
+                  PlainText {
+                    visible: text !== "" && !row.confirm
+                    width: parent.width
+                    text: row.modelData.description
+                    font.pixelSize: Style.font.bodySmall
+                    opacity: 0.75
+                    wrapMode: Text.Wrap
+                    maximumLineCount: 2
+                  }
+                  PlainText {
+                    visible: !row.confirm
+                    width: parent.width
+                    text: (row.active ? strings.t("active") + "  ·  " : "")
+                      + strings.tn("windows", row.modelData.windows).arg(Commons.I18n.formatNumber(row.modelData.windows))
+                    font.pixelSize: Style.font.caption
+                    opacity: 0.55
+                  }
+                }
+
+                Row {
+                  id: actions
+                  visible: !row.confirm
+                  anchors.right: parent.right
+                  anchors.rightMargin: Style.space(8)
+                  anchors.verticalCenter: parent.verticalCenter
+                  spacing: Style.space(2)
+
+                  PanelActionButton {
+                    iconText: root.updated === row.modelData.id ? "󰄬" : "󰑐"
+                    tooltipText: root.updated === row.modelData.id ? strings.t("updated") : strings.t("update")
+                    foreground: Commons.Color.popups.text
+                    onClicked: root.update(row.modelData.id)
+                  }
+                  PanelActionButton {
+                    iconText: "󰩺"
+                    tooltipText: strings.t("delete")
+                    foreground: Commons.Color.popups.text
+                    hoverColor: Commons.Color.urgent
+                    onClicked: root.confirming = row.modelData.id
+                  }
+                  PanelActionButton {
+                    iconText: "󰲶"
+                    tooltipText: strings.t("edit")
+                    foreground: Commons.Color.popups.text
+                    onClicked: root.edit(row.modelData.id)
+                  }
+                }
+
+                Row {
+                  id: confirmActions
+                  visible: row.confirm
+                  anchors.right: parent.right
+                  anchors.rightMargin: Style.space(8)
+                  anchors.verticalCenter: parent.verticalCenter
+                  spacing: Style.space(6)
+
+                  Button {
+                    text: strings.t("cancel")
+                    foreground: Commons.Color.popups.text
+                    bordered: true
+                    onClicked: root.confirming = ""
+                  }
+                  Button {
+                    text: strings.t("delete")
+                    foreground: Commons.Color.urgent
+                    bordered: true
+                    onClicked: root.remove(row.modelData.id)
+                  }
                 }
               }
             }

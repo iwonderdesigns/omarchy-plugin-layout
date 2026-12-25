@@ -32,7 +32,7 @@ Saving a layout reuses the current setup, or asks for a setup name if it is new.
 ![Naming a new setup while saving a layout](docs/screenshots/monitor-setup-save.png)
 ![Naming the current setup](docs/screenshots/monitor-setup-update.png)
 
-A layout for another setup shows **Different monitor setup**, and older layouts show **Monitor setup not recorded** until updated. Both remain loadable, but neither is marked active. Editing only the layout's name or description does not change its monitor association.
+The list groups layouts by monitor setup, with the current setup first and other setups in alphabetical order. Each group keeps its saved order. A **Current** badge marks the connected setup. Older layouts appear last under **Monitor setup not recorded** until updated. Layouts outside the current setup remain loadable but cannot be marked active. Editing only the layout's name or description does not change its monitor association.
 
 ![Layouts saved for other monitor setups](docs/screenshots/monitor-setups-mismatch.png)
 
