@@ -10,8 +10,10 @@
   layouts.py delete ID
   layouts.py load ID [MISSING FAILED]     put the windows back, opening missing apps;
                                           with those two headlines, it notifies of trouble
+  layouts.py wait                         return once no layout is loading
 
-Every command prints one JSON object. No window is ever closed.
+Every command prints one JSON object, but wait prints another first if it has to
+wait. No window is ever closed.
 """
 import fcntl
 import json
@@ -659,12 +661,35 @@ def write_store(layouts, setups=None):
 @contextmanager
 def locked(name, wait):
     runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir())
-    with open(runtime / f"iwonderdesigns.layout.{name}.lock", "w") as file:
+    with open(runtime / f"iwonderdesigns.layout.{name}.lock", "a") as file:
         try:
             fcntl.flock(file, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
         except BlockingIOError as error:
             raise LayoutError("A layout is already loading") from error
+        yield file
+
+
+@contextmanager
+def busy():
+    """Held while a layout loads. The bar watches the file for the write, then
+    runs wait, which is let go even if the load is killed. It is apart from the
+    load lock so that a waiter taking it can't turn away the next load."""
+    with locked("busy", wait=True) as file:
+        file.truncate(0)
+        file.write(str(os.getpid()))
+        file.flush()
         yield
+
+
+def wait():
+    try:
+        with locked("busy", wait=False):
+            pass
+    except LayoutError:
+        print(json.dumps({"ok": True, "busy": True}), flush=True)
+        with locked("busy", wait=True):
+            pass
+    return {"ok": True, "busy": False}
 
 
 def captured():
@@ -739,13 +764,15 @@ def status():
 
 def run(argv):
     command, args = (argv[0], argv[1:]) if argv else ("", [])
-    needs = {"status": 0, "save": 1, "update": 1, "edit": 2, "delete": 1, "load": 1, "setup-name": 1}
+    needs = {"status": 0, "save": 1, "update": 1, "edit": 2, "delete": 1, "load": 1, "setup-name": 1, "wait": 0}
     if command not in needs or len(args) < needs[command]:
         raise LayoutError(__doc__.strip())
+    if command == "wait":
+        return wait()
     if command == "load":
         headlines = args[1:3] if len(args) >= 3 else None
         try:
-            with locked("load", wait=False):
+            with locked("load", wait=False), busy():
                 missing = load(find(read_store(), args[0]))
         except Exception as error:
             if headlines:

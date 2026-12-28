@@ -57,6 +57,8 @@ Switching to a layout:
 - scales sizes to the monitor, if it has changed;
 - watches for a few seconds afterwards, and puts back windows that open late or move as their app starts.
 
+The bar icon turns into a spinner until all of that is done, and meanwhile you can't choose another layout, save a new one or update one.
+
 ## Limits
 
 - An app's contents are up to the app. Browser tabs and open files come back only if it restores them.

@@ -27,6 +27,7 @@
   "newSetupHelp": "Name this monitor setup so you can recognize layouts saved for it.",
   "unknownSetup": "Monitor setup not recorded",
   "current": "Current",
+  "loading": "Switching layouts…",
   "missingTitle": "Some apps didn't open",
   "failed": "Couldn't switch layouts"
 }

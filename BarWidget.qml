@@ -24,6 +24,10 @@ BarWidget {
   property string updated: ""
   property string pendingUpdate: ""
   property int cursor: -1
+  // A layout is loading, or its windows are still being waited for.
+  property bool busy: false
+  // Saving the form would record the windows, which are on the move while busy.
+  readonly property bool savesWindows: editing === "new" || pendingUpdate !== ""
 
   property bool popupOpen: false
   // open, close and opened let a key binding toggle the card:
@@ -72,11 +76,13 @@ BarWidget {
 
   // On its own, so that a reloading shell can't stop it with windows half moved.
   function load(id) {
+    if (busy) return
     close()
     Quickshell.execDetached([helper, "load", id, strings.t("missingTitle"), strings.t("failed")])
   }
 
   function update(id) {
+    if (busy) return
     if (!currentMonitorSetup) {
       editSetup(id)
       return
@@ -125,7 +131,7 @@ BarWidget {
 
   function submit() {
     var name = nameField.text.trim()
-    if (name === "") return
+    if (name === "" || (busy && savesWindows)) return
     if (editing === "setup") {
       if (pendingUpdate !== "") saveUpdate(pendingUpdate, name)
       else change(["setup-name", name], showList)
@@ -165,6 +171,39 @@ BarWidget {
     stdout: StdioCollector { onStreamFinished: if (root.receive(text) && changer.done) changer.done() }
   }
 
+  // Loads run on their own, and may have been started from another monitor's bar
+  // or before the shell reloaded, so the helper's lock says when one is going.
+  Process {
+    id: waiter
+    property bool again: false
+    property bool ready: false
+    command: [root.helper, "wait"]
+    running: true
+    stdout: SplitParser {
+      onRead: function(line) {
+        try { root.busy = JSON.parse(line).busy === true } catch (e) {}
+      }
+    }
+    onExited: {
+      root.busy = false
+      ready = true
+      if (root.popupOpen) root.refresh()
+      if (again) {
+        again = false
+        running = true
+      }
+    }
+  }
+  FileView {
+    // The first wait creates the file.
+    path: waiter.ready ? (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/iwonderdesigns.layout.busy.lock" : ""
+    watchChanges: true
+    onFileChanged: {
+      if (waiter.running) waiter.again = true
+      else waiter.running = true
+    }
+  }
+
   Timer { id: updatedTimer; interval: 1500; onTriggered: root.updated = "" }
 
   // Windows moving while the card is open can change which layout is active.
@@ -181,9 +220,19 @@ BarWidget {
     id: button
     anchors.fill: parent
     bar: root.bar
-    text: "󰕴"
-    tooltipText: strings.t("title")
+    text: root.busy ? "\u{F0772}" : "󰕴"
+    tooltipText: root.busy ? strings.t("loading") : strings.t("title")
+    textRotation: root.busy ? spin : 0
     onPressed: root.popupOpen = !root.popupOpen
+
+    property real spin: 0
+    NumberAnimation on spin {
+      from: 0
+      to: 360
+      duration: Style.duration(900)
+      loops: Animation.Infinite
+      running: root.busy && !Style.reduceMotion
+    }
   }
 
   component PlainText: Text {
@@ -248,6 +297,7 @@ BarWidget {
           anchors.verticalCenter: parent.verticalCenter
           iconText: "󰐕"
           tooltipText: strings.t("new")
+          enabled: !root.busy
           foreground: Commons.Color.popups.text
           onClicked: root.edit("new")
         }
@@ -291,6 +341,14 @@ BarWidget {
             color: Commons.Color.urgent
             wrapMode: Text.Wrap
             maximumLineCount: 4
+          }
+
+          PlainText {
+            visible: root.busy && (root.editing === "" || root.savesWindows)
+            width: parent.width
+            text: strings.t("loading")
+            color: Commons.Color.accent
+            wrapMode: Text.Wrap
           }
 
           Item {
@@ -385,7 +443,7 @@ BarWidget {
                 id: saveButton
                 text: strings.t("save")
                 foreground: Commons.Color.popups.text
-                enabled: nameField.text.trim() !== "" && !changer.running
+                enabled: nameField.text.trim() !== "" && !changer.running && !(root.busy && root.savesWindows)
                   && !(root.editing === "new" && !root.currentMonitorSetup && setupField.text.trim() === "")
                 opacity: enabled ? 1 : 0.5
                 focusable: true
@@ -469,7 +527,7 @@ BarWidget {
                 MouseArea {
                   id: rowMouse
                   anchors.fill: parent
-                  enabled: !row.confirm
+                  enabled: !row.confirm && !root.busy
                   hoverEnabled: true
                   cursorShape: Qt.PointingHandCursor
                   onClicked: root.load(row.modelData.id)
@@ -494,6 +552,7 @@ BarWidget {
                   anchors.rightMargin: Style.space(8)
                   anchors.verticalCenter: parent.verticalCenter
                   spacing: Style.space(2)
+                  opacity: root.busy && !row.confirm ? 0.5 : 1
 
                   PlainText {
                     width: parent.width
@@ -533,6 +592,7 @@ BarWidget {
                   PanelActionButton {
                     iconText: root.updated === row.modelData.id ? "󰄬" : "󰑐"
                     tooltipText: root.updated === row.modelData.id ? strings.t("updated") : strings.t("update")
+                    enabled: !root.busy
                     foreground: Commons.Color.popups.text
                     onClicked: root.update(row.modelData.id)
                   }

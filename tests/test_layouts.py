@@ -3,6 +3,8 @@ import importlib.util
 import json
 import os
 import stat
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -129,6 +131,26 @@ class Store(unittest.TestCase):
         for args in (["save", "  "], ["delete", "nope"], ["load", "nope"], ["bogus"], []):
             with self.assertRaises(L.LayoutError):
                 L.run(args)
+
+    def test_wait_reports_a_load_until_it_ends(self):
+        with tempfile.TemporaryDirectory() as runtime, mock.patch.dict(os.environ, XDG_RUNTIME_DIR=runtime):
+            saved = L.run(["save", "One"])["layouts"][0]
+            script = Path(__file__).parent.parent / "scripts/layouts.py"
+            waiters = []
+
+            def load(layout):
+                waiter = subprocess.Popen([sys.executable, script, "wait"], stdout=subprocess.PIPE, text=True)
+                self.addCleanup(waiter.stdout.close)
+                waiters.append(waiter)
+                self.assertTrue(json.loads(waiter.stdout.readline())["busy"])
+                self.assertIsNone(waiter.poll())
+                raise L.LayoutError("trouble")
+
+            with mock.patch.object(L, "load", side_effect=load), self.assertRaises(L.LayoutError):
+                L.run(["load", saved["id"]])
+            self.assertFalse(json.loads(waiters[0].stdout.readline())["busy"])
+            self.assertEqual(waiters[0].wait(5), 0)
+            self.assertEqual(L.run(["wait"]), {"ok": True, "busy": False})
 
     def test_a_broken_file_is_never_overwritten(self):
         self.file.parent.mkdir()
