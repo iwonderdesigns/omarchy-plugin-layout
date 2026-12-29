@@ -28,6 +28,11 @@
   "unknownSetup": "Monitor setup not recorded",
   "current": "Current",
   "loading": "Switching layouts…",
+  "switchingTo": "Switching to %1",
+  "opening": "Opening %1",
+  "opened": "%1 opened",
+  "arranging": "Arranging %1",
+  "settling": "Checking that windows stay in place",
   "missingTitle": "Some apps didn't open",
   "failed": "Couldn't switch layouts"
 }

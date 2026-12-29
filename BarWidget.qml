@@ -3,6 +3,7 @@ import QtQuick.Controls as Controls
 import Quickshell
 import Quickshell.Hyprland
 import Quickshell.Io
+import Quickshell.Wayland
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
@@ -26,6 +27,9 @@ BarWidget {
   property int cursor: -1
   // A layout is loading, or its windows are still being waited for.
   property bool busy: false
+  // What the load is doing, as the helper tells it.
+  property var progress: null
+  readonly property string monitorName: root.QsWindow.window?.screen?.name ?? ""
   // Saving the form would record the windows, which are on the move while busy.
   readonly property bool savesWindows: editing === "new" || pendingUpdate !== ""
 
@@ -182,10 +186,12 @@ BarWidget {
     stdout: SplitParser {
       onRead: function(line) {
         try { root.busy = JSON.parse(line).busy === true } catch (e) {}
+        waiter.ready = true
       }
     }
     onExited: {
       root.busy = false
+      root.progress = null
       ready = true
       if (root.popupOpen) root.refresh()
       if (again) {
@@ -195,10 +201,15 @@ BarWidget {
     }
   }
   FileView {
+    id: progressFile
     // The first wait creates the file.
     path: waiter.ready ? (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/iwonderdesigns.layout.busy.lock" : ""
     watchChanges: true
+    printErrors: false
+    // Caught halfway through a write it doesn't parse, and another change follows.
+    onLoaded: try { root.progress = JSON.parse(text()) } catch (e) {}
     onFileChanged: {
+      reload()
       if (waiter.running) waiter.again = true
       else waiter.running = true
     }
@@ -232,6 +243,91 @@ BarWidget {
       duration: Style.duration(900)
       loops: Animation.Infinite
       running: root.busy && !Style.reduceMotion
+    }
+  }
+
+  // What the load is doing, on the monitor it was started from. Every monitor's
+  // bar has this widget, so the others keep theirs closed.
+  OverlayWindow {
+    id: overlay
+    readonly property var opening: root.progress?.opening ?? []
+    readonly property string step: root.progress?.step ?? ""
+
+    screen: root.QsWindow.window?.screen ?? null
+    shown: root.busy && root.monitorName !== "" && root.progress?.monitor === root.monitorName
+    shownKeyboardFocus: WlrKeyboardFocus.None
+    WlrLayershell.namespace: "iwonderdesigns-layout-progress"
+    // Only to be looked at: clicks go to what is under it.
+    mask: Region {}
+
+    BorderSurface {
+      id: card
+      readonly property int pad: Style.space(16)
+      width: Style.space(320)
+      height: steps.implicitHeight + pad * 2 + borderTop + borderBottom
+      anchors.horizontalCenter: parent.horizontalCenter
+      anchors.bottom: parent.bottom
+      anchors.bottomMargin: Style.space(67)
+      color: Util.alpha(Commons.Color.background, 0.97)
+      borderSpec: Border.surfaceSpec("popups", "border", Commons.Color.popups.border, Math.max(1, Style.space(2)))
+      radius: Style.cornerRadius
+
+      Column {
+        id: steps
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.verticalCenter: parent.verticalCenter
+        anchors.leftMargin: card.pad + card.borderLeft
+        anchors.rightMargin: card.pad + card.borderRight
+        spacing: Style.space(6)
+
+        PlainText {
+          width: parent.width
+          text: strings.t("switchingTo").arg(root.progress?.layout ?? "")
+          font.pixelSize: Style.font.subtitle
+          font.bold: true
+        }
+
+        Repeater {
+          // By number, so that a change doesn't start every spinner over.
+          model: overlay.opening.length
+
+          Step {
+            required property int index
+            readonly property var app: overlay.opening[index]
+            done: app?.open === true
+            text: strings.t(done ? "opened" : "opening").arg(app?.name ?? "")
+          }
+        }
+
+        Step {
+          visible: overlay.step === "arranging" || overlay.step === "settling"
+          text: overlay.step === "arranging" ? strings.t("arranging").arg(root.progress?.window ?? "") : strings.t("settling")
+        }
+      }
+    }
+  }
+
+  component Step: Row {
+    id: stepRow
+    property bool done: false
+    property alias text: stepText.text
+    width: parent.width
+    spacing: Style.space(10)
+    opacity: done ? 0.6 : 1
+
+    PlainText {
+      id: mark
+      width: Style.space(18)
+      horizontalAlignment: Text.AlignHCenter
+      text: stepRow.done ? "\u{F012C}" : "\u{F0772}"
+      color: Commons.Color.accent
+      elide: Text.ElideNone
+      rotation: stepRow.done ? 0 : button.spin
+    }
+    PlainText {
+      id: stepText
+      width: parent.width - mark.width - parent.spacing
     }
   }
 

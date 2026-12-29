@@ -34,6 +34,9 @@ CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config")
 STORE = Path(os.environ.get("OMARCHY_LAYOUTS_FILE") or CONFIG / "omarchy/layouts.json")
 # Apps start in units of their own, so restarting the shell doesn't close them.
 LAUNCHER = shlex.split(os.environ.get("OMARCHY_LAYOUTS_LAUNCHER", "uwsm-app --"))
+# Which block of ten workspaces each monitor has, as Omarchy keeps it.
+BLOCKS = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "omarchy/monitors/workspaces"
+SLOTS = 10
 LAUNCH_TIMEOUT = float(os.environ.get("OMARCHY_LAYOUTS_TIMEOUT", "20"))
 # Apps swap a splash for their real window, or move it, just after opening.
 SETTLE, SETTLE_LAUNCHED = 1.0, 6.0
@@ -195,7 +198,9 @@ def is_active(layout, now):
 
 def active_ids(layouts, now):
     """The layouts on screen. One that is part of another gives way to the fuller one."""
-    active = [layout for layout in layouts if is_active(layout, now)]
+    # As it was saved, or as loading it would number it.
+    monitors = blocks()
+    active = [layout for layout in layouts if is_active(layout, now) or is_active(renumbered(layout, monitors), now)]
     most = max((len(layout["windows"]) for layout in active), default=0)
     return {layout["id"] for layout in active if len(layout["windows"]) == most}
 
@@ -377,26 +382,114 @@ def launch(window, another):
     return True
 
 
+# --- Telling the bar what a load is doing ---------------------------------------
+
+class Progress:
+    """What a load is doing, written to the busy file for the overlay to show."""
+    def __init__(self):
+        self.file, self.now = None, {}
+
+    def start(self, file):
+        self.file, self.now = file, {}
+        self.show(step="starting")
+
+    def show(self, **changes):
+        now = {**self.now, **changes}
+        if not self.file or now == self.now:
+            return
+        self.now = now
+        try:
+            self.file.truncate(0)
+            self.file.write(json.dumps(now))
+            self.file.flush()
+        except OSError as error:
+            print(f"progress: {error}", file=sys.stderr)
+
+    def opening(self, saved, missing, pairs):
+        self.show(opening=[{"name": app_name(saved[i]), "open": i in pairs} for i in missing])
+
+
+progress = Progress()
+
+
 # --- Loading --------------------------------------------------------------------
 
-def spare_workspace(near, used):
-    """An empty workspace in the same block of ten, which Omarchy keeps per monitor."""
+def spare_workspace(near, used, wanted):
+    """An empty workspace in the same block of ten, which Omarchy keeps per monitor,
+    or in a full block one that the layout doesn't want."""
     if not near.isdigit():
         return None
     start = (int(near) - 1) // 10 * 10 + 1
-    return next((str(n) for n in range(start, start + 10) if str(n) not in used), None)
+    block = [str(n) for n in range(start, start + SLOTS)]
+    return next((n for n in block if n not in used), None) or next((n for n in block if n not in wanted), None)
+
+
+def block_of(name):
+    return (int(name) - 1) // SLOTS if name.isdigit() and int(name) else None
+
+
+def blocks():
+    """The connected monitors with their blocks. None on an Omarchy without them."""
+    try:
+        rows = [line.split("\t") for line in BLOCKS.read_text().splitlines()]
+        # Monitors that are alike have a number after the description.
+        return [{"name": row[1], "description": re.sub(r" #\d+$", "", row[2]), "block": int(row[0])}
+                for row in rows if len(row) == 3 and row[1]]
+    except (OSError, ValueError):
+        return []
+
+
+def renumbered(layout, monitors):
+    """The layout with each workspace in the block of its monitor. One of another
+    monitor's shows in the bar after the monitor's own, under a number twice."""
+    owned = {m["name"]: m["block"] for m in monitors}
+    names = [w["name"] for w in layout["workspaces"]]
+    taken, strays, new = set(names), [], {}
+    for workspace in layout["workspaces"]:
+        block, home = block_of(workspace["name"]), owned.get(monitor_for(workspace, monitors))
+        if None not in (block, home) and block != home:
+            strays.append((int(workspace["name"]), home))
+    for number, home in sorted(strays):
+        first = home * SLOTS + 1
+        # The same number on its own monitor if it can, or the first that is free.
+        for candidate in [first + (number - 1) % SLOTS, *range(first, first + SLOTS)]:
+            if str(candidate) not in taken:
+                new[str(number)] = str(candidate)
+                taken.add(str(candidate))
+                break
+    if not new:
+        return layout
+    return {**layout,
+            "workspaces": [{**w, "name": new.get(w["name"], w["name"])} for w in layout["workspaces"]],
+            "windows": [{**w, "workspace": new.get(w["workspace"], w["workspace"])} for w in layout["windows"]]}
+
+
+def tidy(layout, monitors):
+    """Have Omarchy put workspaces that aren't in the layout in their monitor's block."""
+    owned = {m["name"]: m["block"] for m in monitors}
+    # It would send away one of the layout's own that found no room.
+    if any(block_of(w["name"]) not in (None, owned.get(monitor_for(w, monitors), block_of(w["name"])))
+           for w in layout["workspaces"]):
+        return
+    if any(w["monitor"] in owned and block_of(w["name"]) not in (None, owned[w["monitor"]])
+           for w in snapshot()["workspaces"]):
+        reply = request("/eval if o and o.workspaces and o.workspaces.reconcile then o.workspaces.reconcile() end").strip()
+        if reply != "ok":
+            print(f"reconcile: {reply}", file=sys.stderr)
 
 
 def open_missing(saved, modes):
     """Open the apps that have no window, and wait for them.
 
-    Returns the pairs, the windows, and whether anything was opened.
+    Returns the pairs, the windows, and those that had to be opened.
     """
     now = snapshot()["windows"]
     pairs = match(saved, now, modes, prefer_title=True)
     missing = [i for i in range(len(saved)) if i not in pairs]
     if not missing:
-        return pairs, now, False
+        return pairs, now, []
+    progress.opening(saved, missing, pairs)
+    progress.show(step="opening")
     running = {w["class"] for w in now}
     waiting = False  # whether anything was opened
     for i in missing:
@@ -407,7 +500,8 @@ def open_missing(saved, modes):
         time.sleep(0.2)
         now = snapshot()["windows"]
         pairs = match(saved, now, modes, prefer_title=True)
-    return pairs, now, waiting
+        progress.opening(saved, missing, pairs)
+    return pairs, now, missing if waiting else []
 
 
 def monitor_for(workspace, monitors):
@@ -432,6 +526,7 @@ def arrange(layout, pairs, now):
 
     placed = [(saved[i], now[j]) for i, j in pairs.items()]
     ours = {have["address"] for _, have in placed}
+    names = {have["address"]: app_name(want) for want, have in placed}
     used = {w["workspace"] for w in now} | set(modes)
 
     for want, have in placed:
@@ -463,7 +558,7 @@ def arrange(layout, pairs, now):
             continue
 
         # Tiles that aren't in the layout would take part of its splits.
-        if strangers and (spare := spare_workspace(name, used)):
+        if strangers and (spare := spare_workspace(name, used, modes)):
             used.add(spare)
             for window in strangers:
                 dispatch("window.move", workspace=spare, follow=False, window=window_ref(window))
@@ -480,6 +575,7 @@ def arrange(layout, pairs, now):
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False)
 
         def put(have):
+            progress.show(step="arranging", window=names[have["address"]])
             dispatch("window.move", workspace=workspace_ref(name), follow=False, window=window_ref(have))
 
         tiles = [{**want, "have": have} for want, have in here if not want["floating"]]
@@ -578,8 +674,12 @@ def misplaced(layout, pairs, now, monitors):
 
 
 def load(layout):
+    monitors = blocks()
+    layout = renumbered(layout, monitors)
     saved = layout["windows"]
     modes = {w["name"]: w["mode"] for w in layout["workspaces"]}
+    progress.show(layout=str(layout["name"]),
+                  monitor=next((m["name"] for m in query("monitors") if m.get("focused")), ""))
     deadline = time.monotonic() + LAUNCH_TIMEOUT
     pairs, windows, launched = open_missing(saved, modes)
 
@@ -588,6 +688,7 @@ def load(layout):
             arrange(layout, pairs, windows)
         finally:
             unpark({w["address"]: w["workspace"] for w in windows})
+        progress.show(step="settling")
 
     place()
     # Watch for windows that were replaced, came late, or moved themselves.
@@ -599,12 +700,14 @@ def load(layout):
         now = snapshot()
         windows = now["windows"]
         pairs = match(saved, windows, modes, prefer_title=True)
+        progress.opening(saved, launched, pairs)
         was_wrong, wrong = wrong, misplaced(layout, pairs, now, query("monitors"))
         # Twice in a row, so as not to act on a window in the middle of opening.
         if wrong and was_wrong and corrections < CORRECTIONS:
             place()
             corrections, wrong = corrections + 1, False
             until = time.monotonic() + settle
+    tidy(layout, monitors)
     return sorted({app_name(w) for i, w in enumerate(saved) if i not in pairs})
 
 
@@ -675,10 +778,11 @@ def busy():
     runs wait, which is let go even if the load is killed. It is apart from the
     load lock so that a waiter taking it can't turn away the next load."""
     with locked("busy", wait=True) as file:
-        file.truncate(0)
-        file.write(str(os.getpid()))
-        file.flush()
-        yield
+        progress.start(file)
+        try:
+            yield
+        finally:
+            progress.file = None
 
 
 def wait():

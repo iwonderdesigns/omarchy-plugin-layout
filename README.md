@@ -54,8 +54,11 @@ Switching to a layout:
 
 - moves windows that are already open, and opens apps that aren't;
 - **never closes a window**. Tiled windows that aren't part of the layout, but are in the way on one of its workspaces, move to an empty workspace on the same monitor;
+- keeps each monitor to its own ten workspaces. One that strayed from another monitor, which the bar shows after the rest with a repeated number, is renumbered to a free one;
 - scales sizes to the monitor, if it has changed;
 - watches for a few seconds afterwards, and puts back windows that open late or move as their app starts.
+
+Meanwhile a card near the bottom of the screen shows which apps are opening and which window is being arranged. It doesn't take the focus, and clicks go through it.
 
 The bar icon turns into a spinner until all of that is done, and meanwhile you can't choose another layout, save a new one or update one.
 

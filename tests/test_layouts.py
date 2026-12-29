@@ -66,6 +66,7 @@ class Active(unittest.TestCase):
     def test_the_fuller_layout_wins(self):
         part, full = arrangement(window("a", LEFT)), arrangement(window("a", LEFT), window("b", RIGHT))
         part["id"], full["id"] = "part", "full"
+        self.enterContext(mock.patch.object(L, "blocks", return_value=[]))
         self.assertEqual(L.active_ids([part, full], full), {"full"})
 
     def test_a_scrolled_strip_is_still_in_place(self):
@@ -114,6 +115,7 @@ class Store(unittest.TestCase):
         self.now = {"windows": [window("a", LEFT, address="0x1", pid=1)],
                     "workspaces": arrangement(window("a", LEFT))["workspaces"], "monitorFingerprint": [0, 1]}
         for patch in (mock.patch.object(L, "STORE", self.file), mock.patch.object(L, "launch_info", return_value={}),
+                      mock.patch.object(L, "BLOCKS", Path(directory.name) / "none"),
                       mock.patch.object(L, "snapshot", side_effect=lambda: json.loads(json.dumps(self.now)))):
             patch.start()
             self.addCleanup(patch.stop)
@@ -299,6 +301,71 @@ class Monitors(unittest.TestCase):
             self.assertEqual(L.snapshot()["monitorFingerprint"], [0])
 
 
+class Blocks(unittest.TestCase):
+    """Omarchy gives each monitor ten workspaces: here A has 1-10 and B 31-40."""
+    MONITORS = [{"name": "A", "description": "one", "block": 0}, {"name": "B", "description": "two", "block": 3}]
+
+    def layout(self, **homes):
+        layout = arrangement(*(window(f"w{name[1:]}", LEFT, name[1:]) for name in homes))
+        for workspace in layout["workspaces"]:
+            workspace["monitor"] = homes["_" + workspace["name"]]
+        return layout
+
+    def names(self, layout):
+        layout = L.renumbered(layout, self.MONITORS)
+        self.assertEqual({w["name"] for w in layout["workspaces"]}, {w["workspace"] for w in layout["windows"]})
+        return {w["class"][1:]: w["workspace"] for w in layout["windows"]}
+
+    def test_strays_join_their_monitors_block(self):
+        layout = self.layout(_1="A", _3="A", _22="A", _32="A", _34="A", _31="B", _2="B")
+        self.assertEqual(self.names(layout), {"1": "1", "3": "3", "22": "4", "32": "5", "34": "6", "31": "31", "2": "33"})
+        self.assertEqual(layout["windows"][2]["workspace"], "22")
+
+    def test_a_number_is_kept_if_free(self):
+        self.assertEqual(self.names(self.layout(_1="A", _34="A")), {"1": "1", "34": "4"})
+
+    def test_others_are_left_alone(self):
+        layout = self.layout(_1="A", _31="B", _21="unplugged")
+        layout["workspaces"].append({"name": "special:x", "monitor": "B", "description": "", "visible": False, "mode": "dwindle"})
+        self.assertIs(L.renumbered(layout, self.MONITORS), layout)
+        self.assertIs(L.renumbered(layout, []), layout)
+
+    def test_a_full_block_keeps_the_guest(self):
+        layout = self.layout(**{f"_{n}": "A" for n in [*range(1, 11), 32]})
+        self.assertEqual(self.names(layout)["32"], "32")
+        with mock.patch.multiple(L, snapshot=mock.DEFAULT, request=mock.DEFAULT) as mocks:
+            L.tidy(layout, self.MONITORS)
+            mocks["request"].assert_not_called()
+
+    def test_tidy_only_when_something_strays(self):
+        layout = self.layout(_1="A")
+        for name, calls in (("2", 0), ("special:x", 0), ("34", 1)):
+            state = {"workspaces": [{"name": name, "monitor": "A"}]}
+            with mock.patch.object(L, "snapshot", return_value=state), mock.patch.object(L, "request", return_value="ok") as request:
+                L.tidy(layout, self.MONITORS)
+                self.assertEqual(request.call_count, calls, name)
+
+    def test_active_as_saved_or_as_renumbered(self):
+        layout = self.layout(_1="A", _34="A")
+        with mock.patch.object(L, "blocks", return_value=self.MONITORS):
+            for now in (layout, L.renumbered(layout, self.MONITORS)):
+                self.assertEqual(L.active_ids([layout], now), {"x"})
+
+    def test_blocks_are_read(self):
+        with tempfile.TemporaryDirectory() as directory:
+            file = Path(directory) / "workspaces"
+            file.write_text("0\tA\tone\n1\t\tunplugged\n3\tB\ttwo #2\n")
+            with mock.patch.object(L, "BLOCKS", file):
+                self.assertEqual(L.blocks(), [*self.MONITORS[:1], {**self.MONITORS[1]}])
+            with mock.patch.object(L, "BLOCKS", file.with_name("none")):
+                self.assertEqual(L.blocks(), [])
+
+    def test_other_windows_find_room(self):
+        self.assertEqual(L.spare_workspace("2", {"1", "2"}, {"2"}), "3")
+        self.assertEqual(L.spare_workspace("2", {str(n) for n in range(1, 11)}, {"1", "2"}), "3")
+        self.assertIsNone(L.spare_workspace("2", {str(n) for n in range(1, 11)}, {str(n) for n in range(1, 11)}))
+
+
 class Loading(unittest.TestCase):
     """Loads against a made-up desktop, where arranging puts matched windows in place."""
 
@@ -326,8 +393,8 @@ class Loading(unittest.TestCase):
         self.placed = {}
         first = state()["windows"]
         pairs = L.match(layout["windows"], first, {}, prefer_title=True)
-        with mock.patch.multiple(L, snapshot=state, arrange=arrange, unpark=mock.DEFAULT,
-                                 open_missing=lambda *_: (pairs, first, launched),
+        with mock.patch.multiple(L, blocks=lambda: [], tidy=mock.DEFAULT, snapshot=state, arrange=arrange, unpark=mock.DEFAULT,
+                                 open_missing=lambda *_: (pairs, first, [0] if launched else []),
                                  query=lambda _: [{"name": "A", "description": ""}]), \
              mock.patch.object(L.time, "sleep", sleep), \
              mock.patch.object(L.time, "monotonic", lambda: self.clock):
@@ -338,6 +405,20 @@ class Loading(unittest.TestCase):
         splash, real = window("slack", RIGHT, "1", address="s"), window("slack", RIGHT, "1", address="r")
         self.assertEqual(self.load(layout, [[splash]] * 3 + [[]] * 3 + [[real]]), [])
         self.assertEqual(self.arranged, [["s"], ["r"]])
+
+    def test_progress_says_what_is_awaited(self):
+        layout = arrangement(window("a", LEFT), window("b", RIGHT, "2"))
+        a, b = window("a", LEFT, address="a"), window("b", LEFT, address="b")
+        steps, file = [], mock.Mock()
+        file.write.side_effect = lambda text: steps.append(json.loads(text))
+        self.addCleanup(setattr, L.progress, "file", None)
+        L.progress.start(file)
+        with mock.patch.object(L, "launch", return_value=True), mock.patch.object(L.time, "sleep"), \
+             mock.patch.object(L, "snapshot", side_effect=[{"windows": w} for w in ([], [a], [a], [a, b])]):
+            self.assertEqual(L.open_missing(layout["windows"], {})[2], [0, 1])
+        self.assertEqual([[app["open"] for app in s["opening"]] for s in steps if s["step"] == "opening"],
+                         [[False, False], [True, False], [True, True]])
+        self.assertEqual([app["name"] for app in steps[-1]["opening"]], ["a", "b"])
 
     def test_a_late_window_is_placed(self):
         layout = arrangement(window("a", LEFT), window("b", RIGHT, "2"))
