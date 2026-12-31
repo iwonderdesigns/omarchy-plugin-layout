@@ -318,7 +318,7 @@ class Blocks(unittest.TestCase):
 
     def test_strays_join_their_monitors_block(self):
         layout = self.layout(_1="A", _3="A", _22="A", _32="A", _34="A", _31="B", _2="B")
-        self.assertEqual(self.names(layout), {"1": "1", "3": "3", "22": "4", "32": "5", "34": "6", "31": "31", "2": "33"})
+        self.assertEqual(self.names(layout), {"1": "1", "3": "3", "22": "2", "32": "4", "34": "5", "31": "31", "2": "32"})
         self.assertEqual(layout["windows"][2]["workspace"], "22")
 
     def test_a_number_is_kept_if_free(self):
@@ -330,9 +330,28 @@ class Blocks(unittest.TestCase):
         self.assertIs(L.renumbered(layout, self.MONITORS), layout)
         self.assertIs(L.renumbered(layout, []), layout)
 
-    def test_a_full_block_keeps_the_guest(self):
-        layout = self.layout(**{f"_{n}": "A" for n in [*range(1, 11), 32]})
-        self.assertEqual(self.names(layout)["32"], "32")
+    def test_a_number_a_stray_leaves_is_free(self):
+        layout = self.layout(**{f"_{n}": "A" for n in [*range(1, 10), 32]}, _10="B")
+        self.assertEqual(self.names(layout)["32"], "10")
+        self.assertEqual(self.names(layout)["10"], "40")
+
+    def test_what_a_full_block_has_no_room_for_goes_to_another_monitor(self):
+        for number, expected in ((32, "32"), (22, "31")):  # B's own, and an unplugged monitor's
+            layout = L.renumbered(self.layout(**{f"_{n}": "A" for n in [*range(1, 11), number]}), self.MONITORS)
+            self.assertEqual(layout["windows"][-1]["workspace"], expected)
+            workspace = next(w for w in layout["workspaces"] if w["name"] == expected)
+            self.assertEqual((L.monitor_for(workspace, self.MONITORS), workspace["visible"]), ("B", False))
+
+    def test_the_hidden_one_is_what_moves(self):
+        layout = self.layout(**{f"_{n}": "A" for n in [*range(1, 10), 32, 34]})
+        for workspace in layout["workspaces"]:
+            workspace["visible"] = workspace["name"] == "34"
+        names = self.names(layout)
+        self.assertEqual((names["34"], names["32"]), ("10", "32"))
+
+    def test_with_every_block_full_the_guest_stays(self):
+        layout = self.layout(**{f"_{n}": "A" for n in [*range(1, 11), 22]}, **{f"_{n}": "B" for n in range(31, 41)})
+        self.assertIs(L.renumbered(layout, self.MONITORS), layout)
         with mock.patch.multiple(L, snapshot=mock.DEFAULT, request=mock.DEFAULT) as mocks:
             L.tidy(layout, self.MONITORS)
             mocks["request"].assert_not_called()

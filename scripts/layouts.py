@@ -441,26 +441,55 @@ def blocks():
 
 def renumbered(layout, monitors):
     """The layout with each workspace in the block of its monitor. One of another
-    monitor's shows in the bar after the monitor's own, under a number twice."""
+    monitor's shows in the bar after the monitor's own, under a number twice.
+    Those that don't fit in a full block go to a monitor that has room."""
     owned = {m["name"]: m["block"] for m in monitors}
     names = [w["name"] for w in layout["workspaces"]]
-    taken, strays, new = set(names), [], {}
+    strays, new, moved = [], {}, {}
     for workspace in layout["workspaces"]:
         block, home = block_of(workspace["name"]), owned.get(monitor_for(workspace, monitors))
         if None not in (block, home) and block != home:
-            strays.append((int(workspace["name"]), home))
-    for number, home in sorted(strays):
-        first = home * SLOTS + 1
-        # The same number on its own monitor if it can, or the first that is free.
-        for candidate in [first + (number - 1) % SLOTS, *range(first, first + SLOTS)]:
-            if str(candidate) not in taken:
-                new[str(number)] = str(candidate)
-                taken.add(str(candidate))
-                break
+            strays.append((not workspace["visible"], int(workspace["name"]), home))
+    if not strays:
+        return layout
+    # The strays leave their numbers, so others can have those.
+    taken = set(names) - {str(number) for _, number, _ in strays}
+
+    def settle(number, candidates):
+        free = next((str(n) for n in candidates if str(n) not in taken), None)
+        if free:
+            new[str(number)] = free
+            taken.add(free)
+        return free
+
+    def slots(block):
+        return range(block * SLOTS + 1, (block + 1) * SLOTS + 1)
+
+    # Those that were showing choose first, so what is moved elsewhere was hidden.
+    # The same number on its own monitor if it can, or the first that is free.
+    crowded = [number for _, number, home in sorted(strays)
+               if not settle(number, [slots(home)[(number - 1) % SLOTS], *slots(home)])]
+    for number in crowded:
+        # On the monitor that has its number, if that is connected, or any other.
+        blocks_left = sorted(owned.values(), key=lambda block: block != block_of(str(number)))
+        own = [number] if block_of(str(number)) in owned.values() else []
+        if free := settle(number, [*own, *(n for block in blocks_left for n in slots(block))]):
+            moved[str(number)] = next(name for name, block in owned.items() if block == block_of(free))
+        elif str(number) in taken:
+            return layout  # every monitor is full, and its number went to another
+        else:
+            taken.add(str(number))
     if not new:
         return layout
-    return {**layout,
-            "workspaces": [{**w, "name": new.get(w["name"], w["name"])} for w in layout["workspaces"]],
+
+    def placed(workspace):
+        name = workspace["name"]
+        result = {**workspace, "name": new.get(name, name)}
+        if name in moved:
+            result.update(monitor=moved[name], description="", visible=False)
+        return result
+
+    return {**layout, "workspaces": [placed(w) for w in layout["workspaces"]],
             "windows": [{**w, "workspace": new.get(w["workspace"], w["workspace"])} for w in layout["windows"]]}
 
 
