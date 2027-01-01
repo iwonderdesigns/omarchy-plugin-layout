@@ -385,6 +385,45 @@ class Blocks(unittest.TestCase):
         self.assertIsNone(L.spare_workspace("2", {str(n) for n in range(1, 11)}, {str(n) for n in range(1, 11)}))
 
 
+class View(unittest.TestCase):
+    """What a layout would look like, by screen: A is right of B."""
+    MONITORS = [{"name": "A", "description": "one", "x": 1920, "y": 0}, {"name": "B", "description": "two", "x": 0, "y": 0}]
+
+    def view(self, layout, blocks=Blocks.MONITORS):
+        with mock.patch.multiple(L, blocks=lambda: blocks, query=lambda what: self.MONITORS, desktop_dirs=lambda: []):
+            return L.view(layout)["screens"]
+
+    def layout(self, homes, **extra):
+        layout = arrangement(*(window(f"w{name}", LEFT, name) for name in homes), **extra)
+        for workspace in layout["workspaces"]:
+            workspace["monitor"] = homes[workspace["name"]]
+        return layout
+
+    def test_screens_and_workspaces_are_in_order(self):
+        screens = self.view(self.layout({"10": "A", "2": "A", "31": "B", "special:x": "B", "21": "gone"}))
+        self.assertEqual([(s["name"], s["connected"], s["hidden"]) for s in screens],
+                         [("B", True, False), ("A", True, False), ("gone", False, False), ("", False, True)])
+        self.assertEqual([[w["label"] for w in s["workspaces"]] for s in screens], [["1"], ["2", "10"], ["1"], ["x"]])
+
+    def test_it_shows_where_a_load_would_put_strays(self):
+        screens = self.view(self.layout({"1": "A", "34": "A"}))
+        self.assertEqual([[w["label"] for w in s["workspaces"]] for s in screens], [["1", "4"]])
+
+    def test_without_blocks_numbers_are_as_they_are(self):
+        self.assertEqual(self.view(self.layout({"12": "A"}), [])[0]["workspaces"][0]["label"], "12")
+
+    def test_windows_stay_on_the_screen_with_the_top_one_last(self):
+        windows = [window("full", [0, 0, 9, 9], fullscreen=2), window("float", [-192, 0, 960, 540], floating=True), window("tile", LEFT)]
+        drawn = L.drawn(windows, "dwindle")
+        self.assertEqual([w["name"] for w in drawn], ["tile", "float", "full"])
+        self.assertEqual([round(drawn[1][k], 3) for k in "xywh"], [0, 0, 0.4, 0.5])
+        self.assertEqual([drawn[2][k] for k in "xywh"], [0, 0, 1, 1])
+
+    def test_a_scrolling_strip_is_fitted_in(self):
+        drawn = L.drawn([window("a", [0, 0, 1920, 1080]), window("b", [1920, 0, 1920, 1080])], "scrolling")
+        self.assertEqual([(w["x"], w["w"]) for w in drawn], [(0, 0.5), (0.5, 0.5)])
+
+
 class Loading(unittest.TestCase):
     """Loads against a made-up desktop, where arranging puts matched windows in place."""
 

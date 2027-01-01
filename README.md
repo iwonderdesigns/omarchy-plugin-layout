@@ -17,7 +17,8 @@ Click the icon in the bar, then:
 
 - **+** saves the current windows as a new layout, with a name and an optional description.
 - **Click a layout** to switch to it. The one on screen now is highlighted.
-- The buttons on the right of each layout **update** it to the current windows, **delete** it (after asking), and **edit** its name and description.
+- The eye on the right of each layout **previews** it: every screen with its workspaces drawn small, and an app icon on each window. It shows where loading the layout now would put things, and **Switch** loads it.
+- The other buttons **update** it to the current windows, **delete** it (after asking), and **edit** its name and description.
 
 ### Monitor setups
 
@@ -38,7 +39,7 @@ The list groups layouts by monitor setup, with the current setup first and other
 
 You can save separate layouts with the same name for different setups. Numeric IDs identify Hyprland's monitor slots, not physical displays: a replacement retaining the same ID counts as the same setup. Plugging in a monitor does not automatically load a layout.
 
-With the keyboard: Up and Down choose, Enter switches, Delete deletes (Enter confirms), Escape closes.
+With the keyboard: Up and Down choose, Enter switches, V previews, Delete deletes (Enter confirms), Escape goes back or closes.
 
 To open the card with a key, bind it to:
 

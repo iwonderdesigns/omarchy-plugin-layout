@@ -35,5 +35,12 @@
   "settling": "Checking that windows stay in place",
   "missingTitle": "Some apps didn't open",
   "failed": "Couldn't switch layouts",
+  "view": "Preview this layout",
+  "back": "Back to the layouts",
+  "switch": "Switch",
+  "showing": "Showing",
+  "laptopScreen": "Laptop screen",
+  "notConnected": "Not connected",
+  "hiddenWorkspaces": "Hidden until called up",
   "version": "Version %1"
 }

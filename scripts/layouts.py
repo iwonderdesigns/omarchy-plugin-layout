@@ -2,6 +2,7 @@
 """Save and restore window arrangements on Hyprland.
 
   layouts.py status                       the saved layouts, and which is on screen
+  layouts.py view ID                      where a layout's windows would go, by screen
   layouts.py save NAME [DESCRIPTION [SETUP_NAME]]
                                          save the windows as a new layout
   layouts.py update ID [SETUP_NAME]        save the windows over a layout
@@ -670,12 +671,16 @@ def notify(headline, body):
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False)
 
 
-def app_name(window):
+def app_info(window, key):
     entry = (window.get("launch") or {}).get("desktop")
     for directory in desktop_dirs() if entry else []:
-        if name := read_entry(directory / entry).get("Desktop Entry", {}).get("Name"):
-            return name
+        if value := read_entry(directory / entry).get("Desktop Entry", {}).get(key):
+            return value
     return window["class"]
+
+
+def app_name(window):
+    return app_info(window, "Name")
 
 
 def unpark(origins):
@@ -895,13 +900,73 @@ def status():
         "currentMonitorSetup": current, "monitorFingerprint": fingerprint}
 
 
+def drawn(windows, mode):
+    """Windows as fractions of their screen, from left to right, the topmost last."""
+    boxes = []
+    for window in windows:
+        x, y, w, h = (0, 0, 1, 1) if window["fullscreen"] else fractions(window)
+        boxes.append([x, y, x + w, y + h])
+    if mode == "scrolling":
+        # The strip runs past the screen, so the whole of it is fitted in.
+        left, right = min(0, *(b[0] for b in boxes)), max(1, *(b[2] for b in boxes))
+        boxes = [[(b[0] - left) / (right - left), b[1], (b[2] - left) / (right - left), b[3]] for b in boxes]
+    result = []
+    for window, box in zip(windows, boxes):
+        left, top, right, bottom = (min(1, max(0, edge)) for edge in box)
+        result.append({"name": clean(app_name(window), 60), "icon": app_info(window, "Icon"),
+                       "title": clean(window["title"], 120), "floating": bool(window["floating"]),
+                       "fullscreen": bool(window["fullscreen"]),
+                       "x": left, "y": top, "w": right - left, "h": bottom - top})
+    return sorted(result, key=lambda w: (w["fullscreen"], w["floating"], w["x"], w["y"]))
+
+
+def view(layout):
+    """The layout as loading it now would leave it, by screen from left to right."""
+    owners = blocks()
+    layout = renumbered(layout, owners)
+    connected = {m["name"]: m for m in query("monitors")}
+    screens = {}
+    for workspace in layout["workspaces"]:
+        name = workspace["name"]
+        windows = [w for w in layout["windows"] if w["workspace"] == name]
+        if not windows:
+            continue
+        hidden = name.startswith("special:")
+        target = None if hidden else monitor_for(workspace, connected.values())
+        monitor = connected.get(target)
+        # One that is gone is told apart by what it is, as its connector may be another's now.
+        key = (hidden, "" if hidden else target or workspace["description"] or workspace["monitor"])
+        connector = target or workspace["monitor"]
+        screen = screens.setdefault(key, {
+            "name": "" if hidden else connector, "hidden": hidden, "connected": bool(monitor),
+            "description": "" if hidden else (monitor or workspace).get("description", ""),
+            "internal": not hidden and bool(re.match("eDP|LVDS|DSI", connector)),
+            "order": [hidden, not monitor, *([monitor["x"], monitor["y"]] if monitor else [0, 0]), connector],
+            "workspaces": []})
+        number = int(name) if name.isdigit() else None
+        # Omarchy's bar counts each monitor's workspaces from 1.
+        label = str((number - 1) % SLOTS + 1) if number and owners else name.removeprefix("special:")
+        width, height = windows[0]["screen"]
+        screen["workspaces"].append({
+            "label": label, "visible": bool(workspace["visible"]) and not hidden, "mode": workspace["mode"],
+            "aspect": width / height, "order": [number is None, number or 0, name],
+            "windows": drawn(windows, workspace["mode"])})
+    ordered = sorted(screens.values(), key=lambda s: s.pop("order"))
+    for screen in ordered:
+        screen["workspaces"].sort(key=lambda w: w.pop("order"))
+    return {"ok": True, "id": layout["id"], "name": str(layout["name"]),
+            "description": str(layout.get("description") or ""), "screens": ordered}
+
+
 def run(argv):
     command, args = (argv[0], argv[1:]) if argv else ("", [])
-    needs = {"status": 0, "save": 1, "update": 1, "edit": 2, "delete": 1, "load": 1, "setup-name": 1, "wait": 0}
+    needs = {"status": 0, "save": 1, "update": 1, "edit": 2, "delete": 1, "load": 1, "view": 1, "setup-name": 1, "wait": 0}
     if command not in needs or len(args) < needs[command]:
         raise LayoutError(__doc__.strip())
     if command == "wait":
         return wait()
+    if command == "view":
+        return view(find(read_store(), args[0]))
     if command == "load":
         headlines = args[1:3] if len(args) >= 3 else None
         try:

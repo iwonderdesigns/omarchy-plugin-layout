@@ -23,6 +23,10 @@ BarWidget {
   // "" shows the list, "new" the form for a new layout, an id that layout's.
   property string editing: ""
   property string confirming: ""
+  // The layout being previewed, as the helper describes it, or null.
+  property var viewing: null
+  readonly property var texts: strings
+  readonly property bool listing: editing === "" && viewing === null
   property string updated: ""
   property string pendingUpdate: ""
   property int cursor: -1
@@ -43,6 +47,7 @@ BarWidget {
   onPopupOpenChanged: {
     if (!popupOpen) return
     editing = ""
+    viewing = null
     confirming = ""
     updated = ""
     pendingUpdate = ""
@@ -159,8 +164,16 @@ BarWidget {
     change(args, showList)
   }
 
+  function preview(id) {
+    if (viewer.running) return
+    confirming = ""
+    viewer.command = [helper, "view", id]
+    viewer.running = true
+  }
+
   function showList() {
     editing = ""
+    viewing = null
     confirming = ""
     pendingUpdate = ""
     keys.forceActiveFocus()
@@ -183,6 +196,21 @@ BarWidget {
     id: changer
     property var done: null
     stdout: StdioCollector { onStreamFinished: if (root.receive(text) && changer.done) changer.done() }
+  }
+
+  Process {
+    id: viewer
+    stdout: StdioCollector {
+      onStreamFinished: {
+        var reply
+        try { reply = JSON.parse(text) } catch (e) { return }
+        root.error = reply.ok ? "" : String(reply.error)
+        // A form may have been opened meanwhile.
+        if (!reply.ok || !root.popupOpen || root.editing !== "") return
+        list.contentY = 0
+        root.viewing = reply
+      }
+    }
   }
 
   // Loads run on their own, and may have been started from another monitor's bar
@@ -356,50 +384,74 @@ BarWidget {
     owner: root
     open: root.popupOpen
     focusTarget: keys
-    contentWidth: popup.fittedContentWidth(Style.space(400))
+    contentWidth: popup.fittedContentWidth(Style.space(root.viewing ? 620 : 400))
     contentHeight: popup.fittedContentHeight(header.height + Style.space(10) + body.implicitHeight
-      + (footer.visible ? footer.height + Style.space(8) : 0), Style.space(560))
+      + (footer.visible ? footer.height + Style.space(8) : 0), Style.space(root.viewing ? 760 : 560))
 
     PanelKeyCatcher {
       id: keys
       anchors.fill: parent
       blocked: root.editing !== ""
       onMoveRequested: function(dx, dy) {
+        if (root.viewing) {
+          list.contentY = Math.max(0, Math.min(list.contentHeight - list.height, list.contentY + dy * Style.space(60)))
+          return
+        }
         if (dy === 0 || root.layouts.length === 0) return
         root.confirming = ""
         root.cursor = root.cursor < 0 ? (dy > 0 ? 0 : root.layouts.length - 1)
           : Math.max(0, Math.min(root.layouts.length - 1, root.cursor + dy))
       }
       onActivateRequested: {
+        if (root.viewing) {
+          root.load(root.viewing.id)
+          return
+        }
         var layout = root.layouts[root.cursor]
         if (!layout) return
         if (root.confirming === layout.id) root.remove(layout.id)
         else root.load(layout.id)
       }
-      onDeleteRequested: if (root.layouts[root.cursor]) root.confirming = root.layouts[root.cursor].id
+      onDeleteRequested: if (root.listing && root.layouts[root.cursor]) root.confirming = root.layouts[root.cursor].id
       onCloseRequested: {
-        if (root.confirming !== "") root.confirming = ""
+        if (root.viewing) root.showList()
+        else if (root.confirming !== "") root.confirming = ""
         else root.close()
+      }
+      onTextKey: function(text) {
+        if (text === "v" && root.listing && root.layouts[root.cursor]) root.preview(root.layouts[root.cursor].id)
       }
 
       Item {
         id: header
         width: parent.width
-        height: Math.max(title.implicitHeight, add.height)
+        height: Math.max(title.implicitHeight, add.height, switchButton.visible ? switchButton.height : 0)
 
+        PanelActionButton {
+          id: back
+          visible: root.viewing !== null
+          anchors.left: parent.left
+          anchors.verticalCenter: parent.verticalCenter
+          iconText: Commons.I18n.rightToLeft ? "\u{F0054}" : "\u{F004D}"
+          tooltipText: strings.t("back")
+          foreground: Commons.Color.popups.text
+          onClicked: root.showList()
+        }
         PlainText {
           id: title
-          anchors.left: parent.left
-          anchors.right: add.left
+          anchors.left: back.visible ? back.right : parent.left
+          anchors.leftMargin: back.visible ? Style.space(6) : 0
+          anchors.right: switchButton.visible ? switchButton.left : add.left
+          anchors.rightMargin: Style.space(8)
           anchors.verticalCenter: parent.verticalCenter
-          text: root.editing === "" ? strings.t("title") : root.editing === "new" ? strings.t("newTitle")
+          text: root.viewing ? root.viewing.name : root.editing === "" ? strings.t("title") : root.editing === "new" ? strings.t("newTitle")
             : root.editing === "setup" ? strings.t("setupTitle") : strings.t("editTitle")
           font.pixelSize: Style.font.subtitle
           font.bold: true
         }
         PanelActionButton {
           id: add
-          visible: root.editing === ""
+          visible: root.listing
           anchors.right: parent.right
           anchors.verticalCenter: parent.verticalCenter
           iconText: "󰐕"
@@ -407,6 +459,18 @@ BarWidget {
           enabled: !root.busy
           foreground: Commons.Color.popups.text
           onClicked: root.edit("new")
+        }
+        Button {
+          id: switchButton
+          visible: root.viewing !== null
+          anchors.right: parent.right
+          anchors.verticalCenter: parent.verticalCenter
+          text: strings.t("switch")
+          foreground: Commons.Color.popups.text
+          bordered: true
+          enabled: !root.busy
+          opacity: enabled ? 1 : 0.5
+          onClicked: root.load(root.viewing.id)
         }
       }
 
@@ -471,8 +535,15 @@ BarWidget {
             wrapMode: Text.Wrap
           }
 
+          LayoutView {
+            visible: root.viewing !== null
+            width: parent.width
+            view: root.viewing
+            strings: root.texts
+          }
+
           Item {
-            visible: root.editing === ""
+            visible: root.listing
             width: parent.width
             height: Math.max(setupLabel.implicitHeight, setupAction.height)
 
@@ -576,7 +647,7 @@ BarWidget {
           }
 
           PlainText {
-            visible: root.editing === "" && root.layouts.length === 0 && root.error === ""
+            visible: root.listing && root.layouts.length === 0 && root.error === ""
             width: parent.width
             text: strings.t("empty")
             wrapMode: Text.Wrap
@@ -584,7 +655,7 @@ BarWidget {
           }
 
           Repeater {
-            model: root.editing === "" ? root.layouts : []
+            model: root.listing ? root.layouts : []
 
             Column {
               id: row
@@ -709,6 +780,12 @@ BarWidget {
                   anchors.verticalCenter: parent.verticalCenter
                   spacing: Style.space(2)
 
+                  PanelActionButton {
+                    iconText: "\u{F0208}"
+                    tooltipText: strings.t("view")
+                    foreground: Commons.Color.popups.text
+                    onClicked: root.preview(row.modelData.id)
+                  }
                   PanelActionButton {
                     iconText: root.updated === row.modelData.id ? "󰄬" : "󰑐"
                     tooltipText: root.updated === row.modelData.id ? strings.t("updated") : strings.t("update")
