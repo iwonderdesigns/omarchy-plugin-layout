@@ -34,5 +34,6 @@
   "arranging": "Arranging %1",
   "settling": "Checking that windows stay in place",
   "missingTitle": "Some apps didn't open",
-  "failed": "Couldn't switch layouts"
+  "failed": "Couldn't switch layouts",
+  "version": "Version %1"
 }

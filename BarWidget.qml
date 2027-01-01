@@ -15,6 +15,7 @@ BarWidget {
   moduleName: "iwonderdesigns.layout"
 
   readonly property string helper: decodeURIComponent(String(Qt.resolvedUrl("scripts/layouts.py")).replace(/^file:\/\//, ""))
+  property string version: ""
   property var layouts: []
   property var currentMonitorSetup: null
   property string error: ""
@@ -52,6 +53,15 @@ BarWidget {
 
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
+
+  // The version that is running, from the manifest beside this file.
+  FileView {
+    path: decodeURIComponent(String(Qt.resolvedUrl("manifest.json")).replace(/^file:\/\//, ""))
+    printErrors: false
+    onLoaded: {
+      try { root.version = String(JSON.parse(text()).version || "") } catch (e) { root.version = "" }
+    }
+  }
 
   function refresh() {
     if (status.running) status.again = true
@@ -347,7 +357,8 @@ BarWidget {
     open: root.popupOpen
     focusTarget: keys
     contentWidth: popup.fittedContentWidth(Style.space(400))
-    contentHeight: popup.fittedContentHeight(header.height + Style.space(10) + body.implicitHeight, Style.space(560))
+    contentHeight: popup.fittedContentHeight(header.height + Style.space(10) + body.implicitHeight
+      + (footer.visible ? footer.height + Style.space(8) : 0), Style.space(560))
 
     PanelKeyCatcher {
       id: keys
@@ -399,13 +410,26 @@ BarWidget {
         }
       }
 
+      PlainText {
+        id: footer
+        visible: root.version !== ""
+        anchors.bottom: parent.bottom
+        anchors.left: parent.left
+        anchors.right: parent.right
+        horizontalAlignment: Text.AlignRight
+        text: strings.t("version").arg(root.version)
+        font.pixelSize: Style.font.caption
+        opacity: 0.45
+      }
+
       Flickable {
         id: list
         anchors.top: header.bottom
         anchors.topMargin: Style.space(10)
         anchors.left: parent.left
         anchors.right: parent.right
-        anchors.bottom: parent.bottom
+        anchors.bottom: footer.visible ? footer.top : parent.bottom
+        anchors.bottomMargin: footer.visible ? Style.space(8) : 0
         contentWidth: width
         contentHeight: body.implicitHeight
         clip: true
